@@ -229,6 +229,7 @@ pub async fn run() -> Result<()> {
                 "metrics":web::metrics(&db,None)?,
                 "baselines":storage::baselines(&db)?,
                 "incidents":web::incidents(&db)?,
+                "quotas":crate::quota::list(&db,&cfg)?,
                 "audits":storage::values(&db,"SELECT payload FROM audits ORDER BY id DESC LIMIT ?",[limit.min(1000)])?,
                 "verify":reports
             });
@@ -250,10 +251,11 @@ pub async fn run() -> Result<()> {
             let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             anyhow::ensure!(check == "ok", "SQLite: {check}");
             write_stdout(&format!(
-                "SQLite {check} | {} channels | admin={} | Telegram={}",
+                "SQLite {check} | {} channels | admin={} | Telegram={} | quota={}",
                 cfg.channels.len(),
                 cfg.admin.enabled,
-                cfg.notifications.telegram.enabled
+                cfg.notifications.telegram.enabled,
+                cfg.quota.enabled
             ))?;
         }
         Command::Channels { .. } => {

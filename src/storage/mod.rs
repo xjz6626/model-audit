@@ -151,7 +151,7 @@ fn reliability(db: &Connection, r: &mut Audit, model: &str) -> Result<()> {
         r.alerts.push(Alert::new(
             AlertType::ErrorSchemaShift,
             Severity::Medium,
-            "Upstream error schema changed".into(),
+            "上游错误响应结构发生变化".into(),
         ));
     }
     let n = errors.len() + usize::from(r.error_schema.is_some());
@@ -159,7 +159,7 @@ fn reliability(db: &Connection, r: &mut Audit, model: &str) -> Result<()> {
         r.alerts.push(Alert::new(
             AlertType::Availability,
             Severity::High,
-            format!("{n}/{} upstream failures", recent.len() + 1),
+            format!("上游连续失败 {n}/{} 次", recent.len() + 1),
         ));
     }
     Ok(())
@@ -327,6 +327,14 @@ fn incidents(
     probe_rule: Option<&str>,
 ) -> Result<()> {
     let now = Utc::now().timestamp();
+    let suppress_front = cfg.downstream.enabled
+        && r.source == AuditSource::Front
+        && probe_rule.is_none()
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audits WHERE source='channel' AND model=?1 AND unixepoch(ts)>=unixepoch(?2)-5)",
+            params![model, r.ts],
+            |row| row.get::<_, bool>(0),
+        )?;
     for a in &r.alerts {
         let rule = json!(a.kind);
         let severity = json!(a.severity);
@@ -344,23 +352,31 @@ fn incidents(
              RETURNING id,acked",
             params![r.channel_slug,model,rule.as_str(),severity.as_str(),r.ts,r.ts,config::redact(&a.message,"")],
             |row|Ok((row.get(0)?,row.get(1)?)))?;
-        if !acked {
+        if !acked && !suppress_front {
             notify::enqueue(db, &cfg.notifications, id, a.severity, &data, now)?;
         }
     }
     if r.completed && r.error_schema.is_none() && !r.parse_capped {
         let mut stmt = db.prepare(
-            "SELECT id,rule_id FROM incidents WHERE channel_slug IS ? AND model=? AND state='open'",
+            "SELECT id,rule_id,severity FROM incidents WHERE channel_slug IS ? AND model=? AND state='open'",
         )?;
         let open = stmt
             .query_map(params![r.channel_slug, model], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, rule) in open {
+        for (id, rule, sev) in open {
             let same_source = match probe_rule {
                 Some(current) => rule == current,
-                None => !rule.starts_with("PROBE_") && rule != "FPD_DEGRADATION",
+                None => {
+                    !rule.starts_with("PROBE_")
+                        && !rule.starts_with("QUOTA_")
+                        && rule != "FPD_DEGRADATION"
+                }
             };
             if !same_source || !observed(&rule, r) || r.alerts.iter().any(|a| json!(a.kind) == rule)
             {
@@ -370,7 +386,17 @@ fn incidents(
                 "UPDATE incidents SET state='recovered',updated_at=? WHERE id=?",
                 params![r.ts, id],
             )?;
-            let data = json!({"ts":r.ts,"severity":"recovery","type":rule,"model":model,"channelSlug":r.channel_slug,"message":"Recovered"});
+            let cancelled = notify::cancel_pending(
+                db,
+                r.channel_slug.as_deref(),
+                model,
+                &rule,
+                now,
+            )?;
+            if sev == "low" || cancelled || suppress_front {
+                continue;
+            }
+            let data = json!({"ts":r.ts,"severity":"recovery","type":rule,"model":model,"channelSlug":r.channel_slug,"message":"异常已恢复"});
             notify::enqueue(
                 db,
                 &cfg.notifications,
@@ -404,6 +430,7 @@ pub fn probe_result(
     };
     db.execute("INSERT INTO evidence(ts,source,channel_slug,model,rule_id,payload) VALUES(?,'probe',?,?,?,?)",params![r.ts,r.channel_slug,model,rule.as_str(),json!({"runId":id,"status":g.status,"score":(g.status!="INCONCLUSIVE").then_some(g.score),"details":g.details}).to_string()])?;
     if matches!(g.status, "FAIL" | "DEGRADED") {
+        let status_zh = if g.status == "FAIL" { "失败" } else { "降级" };
         r.alerts.push(Alert::new(
             kind,
             if g.status == "FAIL" {
@@ -412,9 +439,9 @@ pub fn probe_result(
                 Severity::Medium
             },
             format!(
-                "{} {} ({}/100), run {id}",
-                rule.as_str().unwrap(),
-                g.status,
+                "{} 判定{}（{}/100 分），任务 #{id}",
+                notify::rule_label(rule.as_str().unwrap()),
+                status_zh,
                 g.score
             ),
         ));
@@ -707,5 +734,61 @@ mod tests {
         }
         assert_eq!(count(&db, "golden_baselines"), 2);
         assert!(count(&db, "notification_outbox") >= 2);
+    }
+
+    #[test]
+    fn low_and_transient_medium_and_duplicate_front_do_not_spam_outbox() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let mut cfg = config::parse_config(
+            r#"{"downstream":{"enabled":true},"channels":[{"slug":"magpie-codex","upstream":"http://127.0.0.1:3425","model":"codex/gpt-6.3-astra"}]}"#,
+        )
+        .unwrap();
+        cfg.notifications.telegram.enabled = true;
+        init(&mut db, &cfg).unwrap();
+
+        let outbox_count = |db: &Connection| -> usize {
+            db.query_row("SELECT count(*) FROM notification_outbox", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // 1. Low incident + recovery -> 0 outbox rows
+        let mut low = record();
+        low.alerts.push(Alert::new(
+            AlertType::TpsAnomalySlow,
+            Severity::Low,
+            "慢".into(),
+        ));
+        incidents(&db, &cfg, &low, "gpt-6.3-astra", None).unwrap();
+        assert_eq!(outbox_count(&db), 0);
+        incidents(&db, &cfg, &record(), "gpt-6.3-astra", None).unwrap();
+        assert_eq!(outbox_count(&db), 0);
+
+        // 2. Medium incident recovering before 15m delay -> cancels pending & sends 0 recovery
+        let mut med = record();
+        med.requested_effort = Some("medium".into());
+        med.alerts.push(Alert::new(
+            AlertType::ReasoningDropped,
+            Severity::Medium,
+            "缺失".into(),
+        ));
+        incidents(&db, &cfg, &med, "gpt-6.3-astra", None).unwrap();
+        assert_eq!(outbox_count(&db), 1);
+        let mut ok = record();
+        ok.reasoning_tokens = Some(20);
+        incidents(&db, &cfg, &ok, "gpt-6.3-astra", None).unwrap();
+        assert_eq!(outbox_count(&db), 0);
+
+        // 3. Downstream channel audit suppresses duplicate front notification within 5s
+        let mut ch = record();
+        ch.source = AuditSource::Channel;
+        ch.channel_slug = Some("magpie-codex".into());
+        ch.returned_model = Some("gpt-6-luna".into());
+        persist(&db, &cfg, &mut ch).unwrap();
+        assert_eq!(outbox_count(&db), 1);
+        let mut front = record();
+        front.source = AuditSource::Front;
+        front.returned_model = Some("gpt-6-luna".into());
+        persist(&db, &cfg, &mut front).unwrap();
+        assert_eq!(outbox_count(&db), 1);
     }
 }

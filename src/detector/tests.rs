@@ -220,3 +220,46 @@ fn diverse_header_and_id_history_has_no_dominant_reference() {
         assert!(check(&r, &mut b, None).is_empty());
     }
 }
+
+#[test]
+fn tool_call_turns_do_not_false_positive_on_reasoning() {
+    let mut b = Live::default();
+    let mut base = sample();
+    base.requested_effort = Some("medium".into());
+    base.reasoning_tokens = Some(60);
+    base.thinking_chars = 200;
+    base.visible_text_bytes = 300;
+    for _ in 0..6 {
+        assert!(check(&base, &mut b, None).is_empty());
+    }
+    // Pure tool-call turn with 0 reasoning tokens must not fire REASONING_DROPPED.
+    let mut tool_only = sample();
+    tool_only.requested_effort = Some("medium".into());
+    tool_only.output_tokens = Some(150);
+    tool_only.reasoning_tokens = Some(0);
+    tool_only.visible_text_bytes = 0;
+    tool_only.tool_argument_bytes = 400;
+    let flags = check(&tool_only, &mut b, None);
+    assert!(
+        !flags.iter().any(|a| matches!(
+            a.kind,
+            ReasoningDropped | ReasoningShrinking | ThinkingShrinking
+        )),
+        "unexpected flags: {flags:?}"
+    );
+    // Large tool-dominated turn with low r/o ratio must not fire REASONING_SHRINKING.
+    let mut large_tool = sample();
+    large_tool.requested_effort = Some("medium".into());
+    large_tool.output_tokens = Some(1900);
+    large_tool.reasoning_tokens = Some(20);
+    large_tool.thinking_chars = 30;
+    large_tool.visible_text_bytes = 40;
+    large_tool.tool_argument_bytes = 6000;
+    let flags = check(&large_tool, &mut b, None);
+    assert!(
+        !flags
+            .iter()
+            .any(|a| matches!(a.kind, ReasoningShrinking | ThinkingShrinking)),
+        "unexpected flags: {flags:?}"
+    );
+}

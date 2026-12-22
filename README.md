@@ -130,7 +130,30 @@ Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers
 }
 ```
 
-Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。每个事件恢复时只入队一次。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。
+Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。每个事件恢复时只入队一次。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。Telegram 告警通知与 Web 管理面板默认使用中文展示。
+
+## 5h / 7d 配额监控告警
+
+支持定时轮询 Magpie 网关的 `GET /v1/magpie/quotas`（默认 `http://127.0.0.1:3425/v1/magpie/quotas`），监测各订阅账号的 5 小时（5h）与 7 天（7d）窗口使用率：
+
+- 当 5h 或 7d 窗口使用率达到 `thresholdPercent`（默认 `90.0`）时，记录告警事件并立即通过 Telegram/Webhook 推送一次中文告警（同一高占用周期内不会重复刷屏）。
+- 当该窗口恢复（使用率降至 `recoverPercent` 默认 `85.0` 或更低，或重置时间推进且低于阈值）时，自动标记恢复并推送一次中文恢复通知。
+- 启用时要求 `0 ≤ recoverPercent < thresholdPercent ≤ 100`，`pollSeconds` 为 5–3600 秒。`providers` 为空时监控全部服务商，非空时忽略大小写匹配。单次响应上限为 1 MiB。
+- 同一账号同类窗口取本次快照最高使用率。账号下线、窗口缺失或返回错误时保留上次状态并标为过期，不触发恢复。连续无法获取快照超过两次轮询间隔加 15 秒也标为过期。取消监控的服务商隐藏，重新启用时沿用原告警状态。
+- Web 管理面板总览页实时展示各窗口使用进度、重置时间与告警状态，并提供「立即检测」按钮（管理 API：`GET /api/v3/quotas`、`POST /api/v3/quotas/check`）。
+
+```json
+{
+  "quota": {
+    "enabled": true,
+    "sourceUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
+    "pollSeconds": 60,
+    "thresholdPercent": 90.0,
+    "recoverPercent": 85.0,
+    "providers": []
+  }
+}
+```
 
 ## 代理与数据
 

@@ -1,12 +1,103 @@
 'use strict'
 const $ = selector => document.querySelector(selector)
 const tabs = ['Overview','Channels','Trends','Alerts','Baselines','Probes','Gallery','Control']
+const tabLabels = {
+  Overview:'总览', Channels:'渠道', Trends:'趋势', Alerts:'告警',
+  Baselines:'基线', Probes:'探针', Gallery:'画廊', Control:'熔断控制'
+}
+const healthZh = {
+  HEALTHY:'健康', DEGRADED:'降级', CRITICAL:'严重', INSUFFICIENT_DATA:'数据不足'
+}
+const severityZh = {
+  low:'低危', medium:'中危', high:'高危', critical:'严重', recovery:'已恢复'
+}
+const stateZh = {
+  open:'告警中', recovered:'已恢复'
+}
+const reasonZh = {
+  completed:'正常完成', http_error:'HTTP 错误', upstream_error:'上游错误',
+  stream_error:'流式中断', client_disconnect:'客户端断开', parse_cap:'解析截断',
+  incomplete:'未完成', invalid_json:'JSON 无效', connection_failure:'连接失败', no_content:'无内容'
+}
+const ruleZh = {
+  MODEL_MISMATCH:'模型不匹配',
+  REASONING_DROPPED:'推理内容缺失',
+  TPS_ANOMALY_FAST:'生成速度异常偏快',
+  TPS_ANOMALY_SLOW:'生成速度异常偏慢',
+  HEADER_SHIFT:'响应头指纹变化',
+  ID_PREFIX_SHIFT:'响应 ID 前缀变化',
+  FPD_DEGRADATION:'行为指纹疑似换模',
+  REASONING_SHRINKING:'推理占比大幅下降',
+  THINKING_SHRINKING:'思考长度大幅下降',
+  SIGNATURE_MISSING:'思考签名缺失',
+  SIGNATURE_FORMAT:'思考签名格式异常',
+  BILLING_DROP:'可见字节计费比下降',
+  CACHE_COLLAPSE:'缓存命中率骤降',
+  TTFT_DRIFT:'首字延迟漂移',
+  SSE_CADENCE_SHIFT:'流式输出节奏变化',
+  ERROR_SCHEMA_SHIFT:'上游错误结构变化',
+  AVAILABILITY:'上游可用性异常',
+  PROBE_AVAILABILITY:'探针可用性异常',
+  PROBE_FPD:'探针：指纹核验异常',
+  PROBE_LADDER:'探针：推理阶梯异常',
+  PROBE_PELICAN:'探针：鹈鹕绘图异常',
+  PROBE_NIAH:'探针：长上下文召回异常',
+  PROBE_CACHE:'探针：缓存命中异常',
+  PROBE_FIDELITY:'探针：工具保真度异常',
+  PROBE_BILLING:'探针：计费用量异常',
+  QUOTA_5H_HIGH:'5小时配额告警',
+  QUOTA_7D_HIGH:'7天配额告警',
+  OPEN:'熔断开启',
+  REOPEN:'熔断重开',
+  HALF_OPEN:'半开探测',
+  CLOSED:'熔断关闭',
+  DRY_RUN:'演练记录',
+  BLOCKED_LAST_CHANNEL:'保护拦截（最后渠道）',
+  MANUAL_OVERRIDE:'人工修改（已暂停）',
+  MANUAL_RESTORE:'手动恢复',
+  WRITE_FAILED:'写入校验失败',
+  PROBE_BLOCKED:'探测受限',
+  ALREADY_DISABLED:'渠道已禁用'
+}
+const probeStatusZh = {
+  QUEUED:'排队中', RUNNING:'运行中', CANCELLING:'取消中', CANCELLED:'已取消',
+  PASS:'通过', DEGRADED:'降级', FAIL:'失败', INCONCLUSIVE:'结论不明',
+  SKIPPED_BUDGET:'预算超限', ERROR:'执行出错'
+}
+const breakerStateZh = { Closed:'关闭（正常）', Open:'开启（熔断）', HalfOpen:'半开（探测中）' }
+const dimZh = { identity:'身份', reasoning:'推理', fidelity:'保真', billing:'计费', cache:'缓存', performance:'性能' }
+const pelicanZh = { validity:'有效性', complete:'完整性', richness:'丰富度', wheels:'车轮', frame:'车架', anatomy:'解剖结构', composition:'构图', constraints:'约束' }
+const windowZh = { '5h':'5小时窗口', '7d':'7天窗口' }
+
 const view = $('#view'), select = $('select')
 let token = '', generation = 0, controlResult, controlling = false
-const esc = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
-const time = ts => new Date(ts).toLocaleString()
+const esc = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
+const markup = Symbol('markup')
+const raw = html => ({[markup]: html})
+const cell = v => v && typeof v === 'object' && markup in v ? v[markup] : esc(v)
+const time = ts => ts && Number.isFinite(new Date(ts).getTime()) ? new Date(ts).toLocaleString('zh-CN', {hour12:false}) : '—'
 const action = (label, i) => '<button data-index="'+i+'">'+label+'</button>'
+const fmtRule = r => ruleZh[r] ? ruleZh[r]+' ('+r+')' : (r || '—')
+const fmtHealth = s => healthZh[s] || s || '暂无样本'
+const fmtChannel = slug => slug === 'front' || !slug ? '主入口 (front)' : slug
 
+const controlReasons = {
+  'Manual simulation':'手动触发熔断演练', 'Restore preview':'渠道恢复预览',
+  'Cooldown elapsed':'冷却结束，开始半开探测', 'New API write or verification failed':'New API 写入或回读校验失败',
+  'Remote priority or status changed. Automatic control paused.':'远端优先级或状态已修改，自动控制暂停',
+  'Automatic probe blocked by autoPaid or autoDeep':'自动恢复探针受 autoPaid 或 autoDeep 策略限制',
+  MANUAL_RESTORE:'已手动恢复渠道原始配置', CLOSED:'恢复探测通过，已自动恢复渠道'
+}
+function controlReason(reason) {
+  if (!reason) return '—'
+  if (Object.hasOwn(controlReasons,reason)) return controlReasons[reason]
+  if (reason.startsWith('Recovery probe ')) {
+    const grade = reason.slice(15)
+    return '恢复探测结果：'+(probeStatusZh[grade]||grade)
+  }
+  return reason.replace(/^Probe FAIL /,'主动探针失败 ').replace(/^Sustained low health /,'健康分持续偏低 ')
+    .replace(/^FamilyMismatch /,'模型系列不匹配 ').replace(/^TierMismatch /,'模型档位不匹配 ')
+}
 async function api(path, data) {
   const headers = {}
   if (token) headers.Authorization = 'Bearer '+token
@@ -15,27 +106,28 @@ async function api(path, data) {
   if (res.status === 401) {
     $('form').hidden = false
     view.replaceChildren()
-    throw Error('Enter a valid bearer token to load audit data.')
+    throw Error('请输入有效的管理员令牌以加载审计数据。')
   }
-  if (!res.ok) throw Error(path+' returned HTTP '+res.status)
+  if (!res.ok) throw Error((path==='quotas/check'?'配额检测失败，请检查 Magpie 服务及响应格式':'管理接口请求失败')+'（HTTP '+res.status+'）')
   return res.json()
 }
 
-function table(title, headings, rows, empty, buttons) {
+function table(title, headings, rows, empty, buttons, headExtra, wrapCols = []) {
   const head = headings.map(x=>'<th>'+esc(x)+'</th>').join('')
-  const body = rows.map((row,i)=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+
+  const body = rows.map((row,i)=>'<tr>'+row.map((x,ci)=>'<td'+(wrapCols.includes(ci)?' class="wrap-cell"':'')+'>'+cell(x)+'</td>').join('')+
     (buttons?'<td>'+buttons(i)+'</td>':'')+'</tr>').join('')
-  return '<section><h2>'+title+'</h2>'+(rows.length?'<table><thead><tr>'+head+
-    (buttons?'<th>Action</th>':'')+'</tr></thead><tbody>'+body+'</tbody></table>':'<p>'+empty+'</p>')+'</section>'
+  const header = headExtra ? '<div class="sec-head"><h2>'+esc(title)+'</h2>'+headExtra+'</div>' : '<h2>'+esc(title)+'</h2>'
+  return '<section>'+header+(rows.length?'<table><thead><tr>'+head+
+    (buttons?'<th>操作</th>':'')+'</tr></thead><tbody>'+body+'</tbody></table>':'<p>'+esc(empty)+'</p>')+'</section>'
 }
 
 function chart(title, data, field, ceiling) {
   const series = data.filter(d=>Number.isFinite(d[field])).reverse()
-  const head = '<section><h2>'+title+'</h2>'
-  if (!series.length) return head+'<p>Waiting for measured samples.</p></section>'
+  const head = '<section><h2>'+esc(title)+'</h2>'
+  if (!series.length) return head+'<p>等待有效测量样本。</p></section>'
   const top = ceiling || Math.ceil(Math.max(1,...series.map(d=>d[field])))
   const points = series.map((d,i)=>[66+i*864/Math.max(1,series.length-1),184-d[field]*156/top])
-  let svg = '<svg class="chart" viewBox="0 0 980 230" role="img" aria-label="'+title+'">'
+  let svg = '<svg class="chart" viewBox="0 0 980 230" role="img" aria-label="'+esc(title)+'">'
   for (let i=0;i<=4;i++) {
     const y = 184-39*i
     svg += '<path stroke="var(--line)" d="M66 '+y+'h864"/><text text-anchor="end" x="55" y="'+(y+4)+'">'+Math.round(top*i/4)+'</text>'
@@ -46,15 +138,56 @@ function chart(title, data, field, ceiling) {
   svg += '<text x="66" y="212">'+esc(time(series[0].ts))+'</text><text x="930" text-anchor="end" y="212">'+esc(time(series.at(-1).ts))+'</text>'
   return head+svg+'</svg></section>'
 }
-const channelTable = channels => table('Channel health',['Channel','Last model','Score','Coverage','Status','Requests'],
-  channels.map(c=>[c.slug,c.latest?.model,c.latest?.score,c.latest?c.latest.coverage+'%':'—',c.latest?.status||'No samples',c.requests]))
+
+function resetTime(ts) {
+  const minutes = Math.ceil((Date.parse(ts)-Date.now())/60000)
+  if (!Number.isFinite(minutes)) return '未知'
+  const duration = minutes<=0 ? '等待重置更新' : minutes>=1440 ? Math.floor(minutes/1440)+' 天 '+Math.floor(minutes%1440/60)+' 小时后'
+    : (minutes>=60 ? Math.floor(minutes/60)+' 小时 ' : '')+minutes%60+' 分钟后'
+  return raw(esc(time(ts))+'<br><span class="countdown">'+duration+'</span>')
+}
+function quotaSection(quotas) {
+  if (!quotas) return ''
+  const title = quotas.enabled
+    ? '5h / 7d 配额监控（≥'+quotas.thresholdPercent+'% 告警，≤'+quotas.recoverPercent+'% 或重置后低于告警线时恢复）'
+    : '5h / 7d 配额监控'
+  const extra = quotas.enabled ? '<button data-quota-check="1">立即检测</button>' : ''
+  const empty = quotas.enabled
+    ? '暂未获取到 5h / 7d 配额数据，点击「立即检测」或等待下一次轮询。'
+    : '未启用 5h / 7d 配额监控（可在 config.json 中设置 quota.enabled = true 开启）。'
+  const rows = (quotas.items || []).map(item => {
+    const used = Number(item.usedPercent || 0)
+    const rem = Number(item.remainingPercent ?? (100 - used))
+    const barCls = item.stale ? 'stale' : item.alerted || used >= quotas.thresholdPercent ? 'danger' : used >= 75 ? 'warn' : ''
+    const badge = item.stale ? '<span class="badge badge-warn">数据过期'+(item.alerted?' · 上次已告警':'')+'</span>' : item.alerted
+      ? '<span class="badge badge-danger">已告警 · 待恢复</span>'
+      : used >= 75
+        ? '<span class="badge badge-warn">偏高</span>'
+        : '<span class="badge badge-ok">正常</span>'
+    return [
+      item.providerName + ' (' + item.channelSlug + ')',
+      item.account,
+      windowZh[item.windowKind] || item.windowName,
+      raw('<div class="quota-bar"><progress class="'+barCls+'" max="100" value="'+used.toFixed(1)+'"></progress><span>'+used.toFixed(1)+'%</span></div>'),
+      rem.toFixed(1)+'%',
+      item.stale ? time(item.resetsAt) : resetTime(item.resetsAt),
+      raw(badge),
+      time(item.updatedAt)
+    ]
+  })
+  return table(title, ['服务商 / 渠道','账号','窗口','已用比例','剩余','预计重置（本地时间）','状态','更新时间'], rows, empty, null, extra)
+}
+
+const channelTable = channels => table('渠道健康状态',['渠道','最近模型','健康分','覆盖率','状态','请求数'],
+  channels.map(c=>[fmtChannel(c.slug),c.latest?.model,c.latest?.score,c.latest?c.latest.coverage+'%':'—',fmtHealth(c.latest?.status),c.requests]),
+  '暂无渠道数据。')
 const bucket = s => {const [channel,...parts]=JSON.parse(s);return [channel||'front',...parts].join(' · ')}
 
 async function refresh() {
   const id = ++generation
   const tab = tabs.find(t=>t===location.hash.slice(1))||tabs[0]
-  $('h1').textContent = tab
-  $('nav').innerHTML = tabs.map(t=>'<a href="#'+t+'" '+(tab===t?'aria-current="page"':'')+'>'+t+'</a>').join('')
+  $('h1').textContent = tabLabels[tab]
+  $('nav').innerHTML = tabs.map(t=>'<a href="#'+t+'" '+(tab===t?'aria-current="page"':'')+'>'+tabLabels[t]+'</a>').join('')
   select.hidden = tab!=='Trends'
   view.onclick=null
   if(tab==='Probes'||tab==='Gallery'){
@@ -63,47 +196,63 @@ async function refresh() {
   }
   let html='', perform
   if (tab==='Overview') {
-    const [metrics,channels,audits]=await Promise.all(['metrics','channels','audits'].map(p=>api(p)))
-    html = '<div class="cards">'+[['Audits',metrics.audits],['Open incidents',metrics.openIncidents],['Pending deliveries',metrics.pending],['Dropped audits',metrics.audit_dropped_total]]
-      .map(([label,n])=>'<article>'+label+'<b>'+n.toLocaleString()+'</b></article>').join('')+'</div>'+channelTable(channels)
-    html += table('Latest requests',['Time','Channel','Requested','Returned','HTTP','TTFT (ms)','Outcome'],
-      audits.slice(0,12).map(a=>[time(a.ts),a.channelSlug||a.source,a.requestedModel,a.returnedModel,a.status,a.ttftAnyMs,a.terminationReason]),'No audits yet. Send a model request through the proxy.')
+    const [metrics,channels,audits,quotas]=await Promise.all(['metrics','channels','audits','quotas'].map(p=>api(p)))
+    html = '<div class="cards">'+[['审计记录',metrics.audits],['未恢复告警',metrics.openIncidents],['待发送通知',metrics.pending],['丢弃审计数',metrics.audit_dropped_total]]
+      .map(([label,n])=>'<article>'+label+'<b>'+esc(n.toLocaleString())+'</b></article>').join('')+'</div>'
+    html += quotaSection(quotas) + channelTable(channels)
+    html += table('最近请求',['时间','渠道','请求模型','返回模型','HTTP','首字延迟 (ms)','结果'],
+      audits.slice(0,12).map(a=>[time(a.ts),fmtChannel(a.channelSlug||a.source),a.requestedModel,a.returnedModel,a.status,a.ttftAnyMs,reasonZh[a.terminationReason]||a.terminationReason]),
+      '暂无审计记录，请通过代理发起模型请求。')
   } else if (tab==='Channels') {
     const channels=await api('channels')
-    html=channelTable(channels)+table('Static routes',['Channel','Upstream','Provider','New API ID','Free'],
-      channels.map(c=>[c.slug,c.upstream,c.provider||'Auto',c.newApiChannelId,c.free?'Yes':'No']))
+    html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道'],
+      channels.map(c=>[fmtChannel(c.slug),c.upstream,c.provider||'自动识别',c.newApiChannelId,c.free?'是':'否']),'暂无静态路由配置。')
   } else if (tab==='Trends') {
     const channels=await api('channels')
     const current=select.value||'front'
-    select.replaceChildren(...channels.map(c=>new Option(c.slug,c.slug,false,current===c.slug)))
+    select.replaceChildren(...channels.map(c=>new Option(fmtChannel(c.slug),c.slug,false,current===c.slug)))
     const [scores,audits]=await Promise.all([api('channels/'+current+'/scores'),api('audits?channel='+current)])
-    html=chart('Health score',scores,'score',100)+chart('Time to first token (ms)',audits,'ttftAnyMs')+chart('Tokens per second',audits,'tps')
+    html=chart('健康分趋势',scores,'score',100)+chart('首字延迟 TTFT (ms)',audits,'ttftAnyMs')+chart('生成速度 TPS (tokens/s)',audits,'tps')
     const dims=['identity','reasoning','fidelity','billing','cache','performance']
-    html+=table('Dimension scores',['Time',...dims],scores.slice(0,20).map(s=>[time(s.ts),...dims.map(k=>s.dimensions[k])]),'No scores yet.')
+    html+=table('各维度评分',['时间',...dims.map(k=>dimZh[k])],scores.slice(0,20).map(s=>[time(s.ts),...dims.map(k=>s.dimensions[k])]),'暂无评分记录。')
   } else if (tab==='Alerts') {
     const incidents=await api('incidents')
-    html=table('Incidents',['Last update','Channel','Model','Rule','Severity','Count','State'],incidents.map(a=>[time(a.ts),a.channelSlug||'front',a.model,a.type,a.severity,a.occurrences,a.state]),'No incidents recorded.',
-      i=>incidents[i].acked?'Acknowledged':incidents[i].state==='open'?action('Acknowledge',i):'—')
+    html=table('告警事件',['最近更新','渠道','模型 / 账号','告警规则','级别','详情','次数','状态'],
+      incidents.map(a=>[
+        time(a.ts),
+        fmtChannel(a.channelSlug),
+        a.model,
+        fmtRule(a.type),
+        severityZh[a.severity]||a.severity,
+        a.message||'—',
+        a.occurrences,
+        stateZh[a.state]||a.state
+      ]),
+      '暂无告警事件。',
+      i=>incidents[i].acked?'已确认':incidents[i].state==='open'?action('确认',i):'—',
+      null,
+      [5]
+    )
     perform=i=>api('incidents/'+incidents[i].id+'/ack',{})
   } else if (tab==='Baselines') {
     const {live,golden}=await api('baselines')
-    html=table('Rolling windows',['Bucket','Samples','Median TPS','Median TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'Waiting for completed, clean responses.',i=>action('Freeze',i))
-    html+=table('Golden versions',['Bucket','Version','Frozen'],golden.map(g=>[bucket(g.bucket),g.version,time(g.ts)]),'Freeze a rolling window to create the first version.',i=>golden[i].active?'Active':action('Activate',live.length+i))
+    html=table('实时滑动窗口',['分组桶','样本数','中位 TPS','中位 TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'等待正常且无告警的完成样本。',i=>action('冻结基线',i))
+    html+=table('黄金基线版本',['分组桶','版本','冻结时间'],golden.map(g=>[bucket(g.bucket),g.version,time(g.ts)]),'冻结一个实时窗口即可创建首个黄金基线版本。',i=>golden[i].active?'生效中':action('激活',live.length+i))
     perform=i=>i<live.length?api('baselines/freeze',{bucket:live[i].bucket}):api('baselines/'+golden[i-live.length].id+'/activate',{})
   } else if (tab==='Control') {
     const [status,log]=await Promise.all([api('breakers'),api('control-log')])
     const {channels,newApiEnabled,breakerEnabled,dryRun}=status
     const settings=s=>s ? s.priority+' / '+s.status : '—'
-    const mode=!breakerEnabled?'Automatic control off':dryRun?'Dry run · Changes are logged only':'Live control'
+    const mode=!breakerEnabled?'自动熔断已关闭':dryRun?'演练模式（Dry Run）· 仅记录日志，不修改远端':'在线自动控制已启用'
     html=newApiEnabled ? '<article class="mode">'+mode+'</article>' : $('#standalone-template').innerHTML
-    if(controlResult)html+='<section role="status"><h2>Last control result</h2><pre>'+esc(JSON.stringify(controlResult,null,2))+'</pre></section>'
-    html+=table('Circuit breakers',['Channel','State','Dry run','New API ID','Priority / status · Original → Applied','Failures','Next check','Last reason'],
-      channels.map(c=>[c.slug,c.state+(c.paused?' · Paused':''),c.dryRun?'Yes':'No',c.newApiChannelId,
-        settings(c.original)+' → '+settings(c.applied),c.failures,c.nextHalfOpenAt==null?'—':time(c.nextHalfOpenAt*1000),c.lastReason||'—']),
-      'No named channels configured.',i=>!newApiEnabled||!channels[i].newApiChannelId?'—':
-        action('Simulate',i)+(channels[i].original?' '+action('Restore',i+channels.length):''))
-    html+=table('Control log',['Time','Channel','Action','State','Reason','Uncovered group / model'],
-      log.map(a=>[time(a.ts),a.channelSlug,a.action,a.state,a.reason,a.details.uncovered?.map(p=>p.join(' / ')).join(', ')]),'No control actions recorded.')
+    if(controlResult)html+='<section role="status"><h2>最近控制结果</h2><pre>'+esc(JSON.stringify(controlResult,(k,v)=>k==='reason'?controlReason(v):v,2))+'</pre></section>'
+    html+=table('熔断器状态',['渠道','状态','演练模式','New API ID','优先级 / 状态（原始 → 当前）','失败次数','下次探测','最近原因'],
+      channels.map(c=>[c.slug,(breakerStateZh[c.state]||c.state)+(c.paused?' · 已暂停':''),c.dryRun?'是':'否',c.newApiChannelId,
+        settings(c.original)+' → '+settings(c.applied),c.failures,c.nextHalfOpenAt==null?'—':time(c.nextHalfOpenAt*1000),controlReason(c.lastReason)]),
+      '未配置命名渠道。',i=>!newApiEnabled||!channels[i].newApiChannelId?'—':
+        action('模拟',i)+(channels[i].original?' '+action('恢复',i+channels.length):''))
+    html+=table('控制操作日志',['时间','渠道','动作','状态','原因','未覆盖分组 / 模型'],
+      log.map(a=>[time(a.ts),a.channelSlug,fmtRule(a.action),breakerStateZh[a.state]||a.state,controlReason(a.reason),a.details.uncovered?.map(p=>p.join(' / ')).join(', ')]),'暂无控制操作记录。')
     perform=async i=>{
       const restore=i>=channels.length,c=channels[i%channels.length]
       const path='breakers/'+c.slug+'/'
@@ -111,7 +260,7 @@ async function refresh() {
       try {
         if(restore){
           const apply=!dryRun
-          if(apply&&!confirm('Restore '+c.slug+' to priority / status '+settings(c.original)+'?'+(c.paused?' This overwrites the current remote settings.':'')))return
+          if(apply&&!confirm('确认将 '+c.slug+' 恢复为 优先级 / 状态 '+settings(c.original)+'？'+(c.paused?' 此操作会覆盖当前的远端配置。':'')))return
           controlResult=await api(path+'restore',{apply})
         }else controlResult=await api(path+'simulate',{})
       }finally{controlling=false}
@@ -120,6 +269,14 @@ async function refresh() {
   if(id!==generation)return
   view.innerHTML=html
   view.onclick=async e=>{
+    if(e.target.dataset.quotaCheck){
+      e.target.disabled=true
+      controlling=true
+      e.target.textContent='检测中…'
+      try{await api('quotas/check',{});await refresh()}catch(err){fail(err)}
+      finally{controlling=false;e.target.disabled=false;e.target.textContent='立即检测'}
+      return
+    }
     const i=e.target.dataset.index
     if(i===undefined)return
     e.target.disabled=true
@@ -129,10 +286,10 @@ async function refresh() {
 }
 function synced(){
   $('#error').textContent=''
-  $('#sync').textContent=new Date().toLocaleTimeString()
+  $('#sync').textContent='已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
   $('form').hidden=true
 }
-function fail(e){$('#error').textContent=e.message;$('#sync').textContent='Paused'}
+function fail(e){$('#error').textContent=e instanceof TypeError?'连接失败，请检查网络或服务状态。':e.message;$('#sync').textContent='同步失败'}
 const load=()=>refresh().catch(fail)
 $('form').onsubmit=e=>{e.preventDefault();token=$('input').value;$('input').value='';load()}
 $('#refresh').onclick=select.onchange=window.onhashchange=load
@@ -150,7 +307,7 @@ async function activeTab(tab,id){
   const channels=await api('channels')
   if(id!==generation)return
   view.replaceChildren($('#'+tab.toLowerCase()+'-template').content.cloneNode(true))
-  for(const c of channels)input('channel').add(new Option(c.slug,c.slug))
+  for(const c of channels)input('channel').add(new Option(fmtChannel(c.slug),c.slug))
   if(tab==='Probes'){
     const request=()=>{
       const probe=input('probe').value,tier=input('tier').value
@@ -164,14 +321,14 @@ async function activeTab(tab,id){
       const body=request()
       $('#run').disabled=true
       if(!input('seed').checkValidity()||body.context!==null&&!input('context').checkValidity()){
-        $('output').textContent='Enter a valid seed and context size.'
+        $('output').textContent='请输入有效的随机种子与上下文长度。'
         return
       }
       const e=await api('probes/estimate',body)
       if(id!==generation||version!==estimateVersion)return
-      $('output').textContent=e.model+' · '+e.protocol+' · '+e.calls+' calls'+(e.externalFpd?' + lmfpd':'')+
-        ' · up to '+e.tokens.toLocaleString()+' tokens · $'+e.cost.toFixed(4)+
-        (['pelican','suite'].includes(body.probe)?(body.seed?' · seeded SVG':' · canonical SVG'):'')
+      $('output').textContent='模型 '+e.model+' · 协议 '+e.protocol+' · 预计 '+e.calls+' 次请求'+(e.externalFpd?' + lmfpd':'')+
+        ' · 上限 '+e.tokens.toLocaleString()+' tokens · 约 $'+e.cost.toFixed(4)+
+        (['pelican','suite'].includes(body.probe)?(body.seed?' · 变体种子 SVG':' · 标准题 SVG'):'')
       $('#run').disabled=false
     }
     $('.controls').oninput=()=>estimate().catch(fail)
@@ -184,7 +341,7 @@ async function activeTab(tab,id){
     }
     await Promise.all([estimate(),queue(id)])
   }else{
-    $('h1').textContent='Pelican SVG Gallery'
+    $('h1').textContent='鹈鹕 SVG 画廊'
     $('#filter').onclick=()=>gallery(id).catch(fail)
     $('#lock').onchange=()=>gallery(id).catch(fail)
     await gallery(id)
@@ -195,9 +352,9 @@ async function queue(id){
   if(!$('#queue'))return
   const runs=await api('probes')
   if(id!==generation)return
-  $('#queue').innerHTML=table('Queue and recent runs',['Run','Started','Probe','Channel','Model','Seed','Status','Score','Cost'],
-    runs.map(r=>[r.runId,time(r.ts),r.probe,r.channel,r.model,r.seedText,r.status,r.score,r.cost==null?'—':'$'+r.cost.toFixed(4)]),
-    'No runs yet. Choose a probe and channel above.',i=>action('Inspect',i)+(active(runs[i])?' '+action('Cancel',i+runs.length):''))
+  $('#queue').innerHTML=table('队列与近期运行',['任务 ID','开始时间','探针','渠道','模型','种子','状态','评分','费用'],
+    runs.map(r=>[r.runId,time(r.ts),r.probe,fmtChannel(r.channel),r.model,r.seedText,probeStatusZh[r.status]||r.status,r.score,r.cost==null?'—':'$'+r.cost.toFixed(4)]),
+    '暂无运行记录，请在上方选择探针与渠道发起测试。',i=>action('查看',i)+(active(runs[i])?' '+action('取消',i+runs.length):''))
   $('#queue').onclick=async e=>{
     const i=Number(e.target.dataset.index)
     if(!Number.isInteger(i))return
@@ -208,13 +365,13 @@ async function queue(id){
     }catch(err){fail(err)}
   }
   if(selectedRun)await inspect(id,selectedRun)
-  if(id===generation)$('#sync').textContent=new Date().toLocaleTimeString()
+  if(id===generation)$('#sync').textContent='已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
 }
 async function inspect(id,run){
   const data=await api('probes/'+run)
   if(id!==generation||run!==selectedRun)return
   $('#result').hidden=false
-  $('#result h2').textContent='Run '+run+' · '+data.status
+  $('#result h2').textContent='任务 #'+run+' · '+(probeStatusZh[data.status]||data.status)
   $('#result pre').textContent=JSON.stringify(data,null,2)
 }
 async function gallery(id){
@@ -230,18 +387,18 @@ async function gallery(id){
   }
   const caps={validity:15,complete:10,richness:10,wheels:15,frame:10,anatomy:20,composition:10,constraints:10}
   const grid=$('.gallery')
-  grid.innerHTML=rows.map(r=>'<article><div class="bar"><strong>'+esc(r.channel)+'</strong><b>'+r.score+'/100</b></div>'+
-    esc(r.model)+' · '+esc(time(r.ts))+'<br>Seed '+esc(r.seed)+' · Run '+r.runId+
-    '<img loading="lazy" alt="Sanitized pelican SVG">'+Object.entries(caps).map(([name,max])=>
-      '<div class="metric">'+name+'<progress max="'+max+'" value="'+r.breakdown[name]+'"></progress>'+r.breakdown[name]+'/'+max+'</div>').join('')+'</article>').join('')||
-    '<section><h2>No matching SVGs</h2><p>Run the pelican probe to add a comparison.</p></section>'
+  grid.innerHTML=rows.map(r=>'<article><div class="bar"><strong>'+esc(fmtChannel(r.channel))+'</strong><b>'+esc(r.score)+'/100</b></div>'+
+    esc(r.model)+' · '+esc(time(r.ts))+'<br>种子 '+esc(r.seed)+' · 任务 #'+esc(r.runId)+
+    '<img loading="lazy" alt="净化后的鹈鹕 SVG 预览">'+Object.entries(caps).map(([name,max])=>
+      '<div class="metric">'+esc(pelicanZh[name]||name)+'<progress max="'+max+'" value="'+esc(r.breakdown[name])+'"></progress>'+esc(r.breakdown[name])+'/'+max+'</div>').join('')+'</article>').join('')||
+    '<section><h2>暂无匹配的 SVG 样本</h2><p>请先运行 pelican 探针以生成对比样本。</p></section>'
   const images=grid.querySelectorAll('img')
   for(const [i,row] of rows.entries()){
     const src='/api/v3/artifacts/'+row.artifactId+'/preview'
     const img=images[i]
     if(!token){img.src=src;continue}
     const res=await fetch(src,{headers:{Authorization:'Bearer '+token}})
-    if(!res.ok)throw Error('Preview HTTP '+res.status)
+    if(!res.ok)throw Error('预览加载失败 HTTP '+res.status)
     const blob=await res.blob()
     if(id!==generation||version!==galleryVersion)return
     img.loading='eager'

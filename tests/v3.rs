@@ -370,3 +370,139 @@ async fn sqlite_write_lock_does_not_stall_forwarding() {
     db.execute_batch("COMMIT").unwrap();
     server.wait(2).await;
 }
+
+#[tokio::test]
+async fn quota_5h_7d_alert_and_recovery_end_to_end() {
+    let state = Arc::new(Mutex::new((50.0_f64, 20.0_f64)));
+    let delivered = Received::default();
+    let st = state.clone();
+    let del = delivered.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let st = st.clone();
+        let del = del.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            if path == "/v1/magpie/quotas" {
+                let (u5, u7) = *st.lock().unwrap();
+                return Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "provider": "codex",
+                        "name": "ChatGPT",
+                        "user": "tester@example.com",
+                        "windows": [
+                            {"name": "5 hours", "used": u5, "remaining": 100.0 - u5, "resetsAt": "2026-12-22T18:00:00Z"},
+                            {"name": "7 days", "used": u7, "remaining": 100.0 - u7, "resetsAt": "2026-12-28T18:00:00Z"}
+                        ]
+                    }]
+                }))
+                .into_response();
+            }
+            if path == "/botfixture/sendMessage" {
+                let body = serde_json::from_slice(
+                    &axum::body::to_bytes(req.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                del.lock().unwrap().push((path, body));
+                return Json(json!({"ok": true})).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let cfg = json!({
+        "listenPort": 0,
+        "upstream": format!("{mock_url}/front"),
+        "admin": {"enabled": true, "listenPort": 0, "bearerToken": "local-test"},
+        "channels": [{"slug": "magpie-codex", "upstream": mock_url, "model": "codex/gpt-6.3-astra"}],
+        "quota": {
+            "enabled": true,
+            "sourceUrl": format!("{mock_url}/v1/magpie/quotas"),
+            "pollSeconds": 3600,
+            "thresholdPercent": 90.0,
+            "recoverPercent": 85.0,
+            "providers": []
+        },
+        "notify": {
+            "telegram": {"enabled": true, "chatId": "42", "apiBase": mock_url}
+        }
+    });
+    fs::write(data.join("config.json"), cfg.to_string()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_model-audit"))
+        .arg("serve")
+        .current_dir(root.path())
+        .env("TELEGRAM_BOT_TOKEN", "fixture")
+        .env("NO_PROXY", "127.0.0.1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line.split_whitespace().nth(2).unwrap().to_string();
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let admin = line.split_whitespace().nth(1).unwrap().to_string();
+    std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::stderr()).unwrap());
+    let s = Server {
+        child,
+        root,
+        url: url.clone(),
+        admin,
+        downstream: url,
+    };
+
+    let wait_msg = async |n: usize| {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while delivered.lock().unwrap().len() < n {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+
+    // Initial check at 50% / 20% -> 2 items tracked, 0 notifications
+    let q = s.api("quotas/check", Some(json!({}))).await;
+    assert_eq!(q["enabled"], true);
+    assert_eq!(q["items"].as_array().unwrap().len(), 2);
+    assert_eq!(delivered.lock().unwrap().len(), 0);
+
+    // 5h hits 92% -> 1 Chinese Telegram alert
+    *state.lock().unwrap() = (92.0, 25.0);
+    s.api("quotas/check", Some(json!({}))).await;
+    wait_msg(1).await;
+    {
+        let msgs = delivered.lock().unwrap();
+        let text = msgs[0].1["text"].as_str().unwrap();
+        assert!(text.contains("QUOTA_5H_HIGH"), "{text}");
+        assert!(text.contains("5小时配额已使用 92.0%"), "{text}");
+    }
+
+    // 5h rises to 98% -> no duplicate alert
+    *state.lock().unwrap() = (98.0, 25.0);
+    s.api("quotas/check", Some(json!({}))).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(delivered.lock().unwrap().len(), 1);
+
+    // 5h recovers to 0% -> 1 Chinese recovery notification
+    *state.lock().unwrap() = (0.0, 25.0);
+    s.api("quotas/check", Some(json!({}))).await;
+    wait_msg(2).await;
+    {
+        let msgs = delivered.lock().unwrap();
+        let text = msgs[1].1["text"].as_str().unwrap();
+        assert!(text.contains("已恢复"), "{text}");
+        assert!(text.contains("5小时配额已恢复"), "{text}");
+    }
+}

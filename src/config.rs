@@ -58,7 +58,6 @@ pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-#[cfg(test)]
 pub fn bjt(ts: &str) -> String {
     DateTime::parse_from_rfc3339(ts).map_or_else(
         |_| ts.to_owned(),
@@ -187,6 +186,7 @@ pub fn parse_config(raw: &str) -> Result<ServerConfig> {
         );
     }
     crate::scheduler::validate(&config)?;
+    crate::quota::validate(&config)?;
     Ok(config)
 }
 

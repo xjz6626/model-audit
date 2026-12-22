@@ -41,3 +41,19 @@ CREATE TABLE IF NOT EXISTS probe_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT 
 CREATE TABLE IF NOT EXISTS probe_schedule(name TEXT PRIMARY KEY,next_run INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS probe_evidence ON evidence(channel_slug,model,rule_id,id) WHERE source='probe';
 CREATE INDEX IF NOT EXISTS probe_tail ON probe_runs(source,id);
+CREATE TABLE IF NOT EXISTS quota_states(
+    key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    provider_name TEXT NOT NULL,
+    channel_slug TEXT NOT NULL,
+    account TEXT NOT NULL,
+    window_kind TEXT NOT NULL,
+    window_name TEXT NOT NULL,
+    alerted INTEGER NOT NULL DEFAULT 0,
+    used_pct REAL NOT NULL,
+    remaining_pct REAL NOT NULL,
+    resets_at TEXT,
+    alerted_resets_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_current(key TEXT PRIMARY KEY);

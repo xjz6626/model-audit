@@ -291,6 +291,7 @@ pub async fn run(cfg: &ServerConfig, req: &Request) -> Result<Value> {
 }
 pub fn start(cfg: Arc<ServerConfig>) -> Result<()> {
     crate::control::start(cfg.clone())?;
+    crate::quota::start(cfg.clone())?;
     tokio::spawn(async move {
         loop {
             if let Err(e) = tick(&cfg, None).await {

@@ -61,6 +61,10 @@ pub enum AlertType {
     ProbeCache,
     ProbeFidelity,
     ProbeBilling,
+    #[serde(rename = "QUOTA_5H_HIGH")]
+    Quota5hHigh,
+    #[serde(rename = "QUOTA_7D_HIGH")]
+    Quota7dHigh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +243,7 @@ pub struct ServerConfig {
     pub admin: Listener,
     pub new_api: crate::config::NewApi,
     pub breaker: crate::config::Breaker,
+    pub quota: crate::quota::Settings,
     #[serde(rename = "notify")]
     pub notifications: Notifications,
     pub max_disk_bytes: u64,

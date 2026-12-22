@@ -86,5 +86,13 @@
     "halfOpenProbeSpacingMinutes": 5,
     "healthTripThreshold": 40,
     "sustainedIncidentMinutes": 15
+  },
+  "quota": {
+    "enabled": false,
+    "sourceUrl": "http://127.0.0.1:3425/v1/magpie/quotas",
+    "pollSeconds": 60,
+    "thresholdPercent": 90.0,
+    "recoverPercent": 85.0,
+    "providers": []
   }
 }

@@ -131,7 +131,9 @@ impl Sample {
             }),
         );
         metric("ttft", r.ttft_any_ms.or(r.ttft_ms).map(|n| n as f64));
-        if total >= c.min_output_tokens_for_reasoning_check && total > 0 {
+        let tool_dominated =
+            r.tool_argument_bytes > 0 && r.tool_argument_bytes >= r.visible_text_bytes;
+        if !tool_dominated && total >= c.min_output_tokens_for_reasoning_check && total > 0 {
             metric("r/o", r.reasoning_tokens.map(|n| n as f64 / total as f64));
             metric(
                 "r/v",
@@ -239,7 +241,7 @@ pub fn evaluate(
             alerts.push(Alert::new(
                 ModelMismatch,
                 Critical,
-                format!("{verdict:?}: {requested} → {ret}"),
+                format!("模型身份不匹配 ({verdict:?}): {requested} → {ret}"),
             ));
         }
     }
@@ -249,20 +251,22 @@ pub fn evaluate(
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let tool_only = r.tool_argument_bytes > 0 && r.visible_text_bytes == 0;
     if (matches!(effort.as_str(), "medium" | "high" | "xhigh" | "max")
         || (effort.is_empty() && r.requested_thinking == Some(true)))
         && requested != "aws-quick/fast"
+        && !tool_only
         && r.output_tokens.unwrap_or_default() >= cfg.min_output_tokens_for_reasoning_check
         && r.reasoning_tokens.unwrap_or_default() == 0
         && r.thinking_chars == 0
         && r.thinking_blocks == 0
     {
-        flag(ReasoningDropped, Medium, "Requested reasoning absent");
+        flag(ReasoningDropped, Medium, "请求开启推理但未返回推理内容");
     }
     if r.signature_format_valid == Some(false)
         || (r.signature_kind.is_some() && !r.signature_complete)
     {
-        flag(SignatureFormat, High, "Malformed or incomplete signature");
+        flag(SignatureFormat, High, "思考签名格式异常或不完整");
     }
     let base = golden.unwrap_or(live);
     let warm = if golden.is_some() {
@@ -290,7 +294,7 @@ pub fn evaluate(
         && r.thinking_chars > 0
         && r.signature_kind.is_none())
     {
-        flag(SignatureMissing, High, "Expected signature absent");
+        flag(SignatureMissing, High, "预期的思考签名缺失");
     }
     if changed(
         Some(&sample.header),
@@ -300,7 +304,7 @@ pub fn evaluate(
             .filter(|h| !h.is_empty())
             .collect(),
     ) {
-        flag(HeaderShift, Medium, "Response header fingerprint changed");
+        flag(HeaderShift, Medium, "响应头指纹发生变化");
     }
     if sample.prefix.is_some()
         && changed(
@@ -311,7 +315,7 @@ pub fn evaluate(
                 .collect(),
         )
     {
-        flag(IdPrefixShift, Medium, "Response identifier prefix changed");
+        flag(IdPrefixShift, Medium, "响应 ID 前缀发生变化");
     }
     let mut drift = live.drift.clone();
     let mut cadence = false;
@@ -331,16 +335,16 @@ pub fn evaluate(
             "r/o" | "r/v" if mid > 0. && ratio < 0.5 => depth = true,
             "thinking" if mid > 0. && ratio < 0.5 => flag(
                 ThinkingShrinking,
-                Medium,
-                "Thinking length below half the reference",
+                Low,
+                "思考长度低于参考基线的一半",
             ),
             "billing" if mid > 0. && ratio < 0.65 => flag(
                 BillingDrop,
                 Medium,
-                "Visible bytes per billed token dropped",
+                "可见字节与计费 token 比例下降",
             ),
             "cache" if mid >= 0.2 && ratio < 0.4 => {
-                flag(CacheCollapse, Medium, "Cache hit ratio collapsed")
+                flag(CacheCollapse, Medium, "缓存命中率骤降")
             }
             "gap50" | "gap95" | "size50" | "size95"
                 if (x - mid).abs() > 5. && !(0.33..=3.).contains(&ratio) =>
@@ -356,7 +360,7 @@ pub fn evaluate(
                 let z = (x.ln_1p() - center) / (1.4826 * mad).max(0.12);
                 let shifted = drift.entry(key.clone()).or_default().update(z);
                 if key == "ttft" && shifted {
-                    flag(TtftDrift, Medium, "Time to first token shifted");
+                    flag(TtftDrift, Medium, "首字延迟 (TTFT) 发生漂移");
                 }
                 if key == "tps" {
                     if ratio >= cfg.tps_high_ratio || (shifted && z > 0.) {
@@ -367,10 +371,10 @@ pub fn evaluate(
                             } else {
                                 Medium
                             },
-                            "Generation accelerated",
+                            "生成速度异常偏快",
                         );
                     } else if ratio <= cfg.tps_low_ratio || shifted {
-                        flag(TpsAnomalySlow, Low, "Generation slowed");
+                        flag(TpsAnomalySlow, Low, "生成速度异常偏慢");
                     }
                 }
             }
@@ -378,13 +382,13 @@ pub fn evaluate(
         }
     }
     if cadence {
-        flag(SseCadenceShift, Medium, "SSE cadence changed");
+        flag(SseCadenceShift, Low, "流式 SSE 推送节奏发生变化");
     }
     if depth {
         flag(
             ReasoningShrinking,
-            High,
-            "Reasoning ratio below half the reference",
+            Medium,
+            "推理占比低于参考基线的一半",
         );
     }
     if !alerts.iter().any(Alert::hard) {

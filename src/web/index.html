@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>Model Audit</title>
+<title>Model Audit 模型审计面板</title>
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head>
@@ -12,33 +12,33 @@
 <header>
 <div class="wrap bar">
 <svg width="34" height="34" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 17h6l3-9 4 16 3-10 2 3h4" fill="none" stroke="var(--surface)" stroke-linejoin="round" stroke-width="2.5"/></svg>
-<strong>Model Audit</strong><small>v3</small>
+<strong>Model Audit 模型审计</strong><small>v3</small>
 <span id="sync" role="status"></span>
-<button id="refresh">Refresh</button>
+<button id="refresh">刷新</button>
 </div>
-<nav class="wrap" aria-label="Dashboard"></nav>
+<nav class="wrap" aria-label="主导航"></nav>
 </header>
 <main class="wrap">
-<div class="bar"><h1></h1><select aria-label="Channel" hidden></select></div>
-<form hidden><label>Admin token <input type="password" required autocomplete="current-password"></label><button>Connect</button></form>
+<div class="bar"><h1></h1><select aria-label="选择渠道" hidden></select></div>
+<form hidden><label>管理员令牌 <input type="password" required autocomplete="current-password"></label><button>连接</button></form>
 <p id="error" role="alert"></p>
 <div id="view"></div>
 </main>
 <template id="standalone-template">
 <section class="mode">
-<h2>Standalone mode</h2>
-<p>Auditing and probes work independently. New API is disabled, so the auditor makes no control requests and leaves routing unchanged.</p>
+<h2>独立审计模式</h2>
+<p>当前未启用 New API 控制集成，被动审计与主动探针独立运行，不会修改上游渠道路由或优先级。</p>
 </section>
 </template>
 <template id="probes-template">
 <section class="controls">
-  <label>Probe<select name="probe"><option>pelican</option><option>suite</option><option>fpd</option><option>ladder</option><option>niah</option><option>cache</option><option>fidelity</option><option>billing</option></select></label>
-  <label>Channel<select name="channel"></select></label>
-  <label>Model<input name="model" placeholder="Channel default" maxlength="256"></label>
-  <label>Tier<select name="tier"><option>quick</option><option>standard</option><option>deep</option></select></label>
-  <label>Seed<input name="seed" type="number" min="0" max="9007199254740991" value="0" required></label>
-  <label hidden>Context<input name="context" type="number" min="256" max="131072" placeholder="16384"></label>
-  <button class="primary" id="run" disabled>Run probe</button>
+  <label>探针类型<select name="probe"><option value="pelican">pelican（鹈鹕绘图）</option><option value="suite">suite（全套探针）</option><option value="fpd">fpd（指纹核验）</option><option value="ladder">ladder（推理阶梯）</option><option value="niah">niah（长上下文召回）</option><option value="cache">cache（缓存命中）</option><option value="fidelity">fidelity（工具保真）</option><option value="billing">billing（计费核对）</option></select></label>
+  <label>渠道<select name="channel"></select></label>
+  <label>模型<input name="model" placeholder="默认使用渠道模型" maxlength="256"></label>
+  <label>档位<select name="tier"><option value="quick">快速 (quick)</option><option value="standard">标准 (standard)</option><option value="deep">深度 (deep)</option></select></label>
+  <label>随机种子<input name="seed" type="number" min="0" max="9007199254740991" value="0" required></label>
+  <label hidden>上下文长度<input name="context" type="number" min="256" max="131072" placeholder="16384"></label>
+  <button class="primary" id="run" disabled>运行探针</button>
   <output aria-live="polite"></output>
 </section>
 <div id="queue"></div>
@@ -46,12 +46,12 @@
 </template>
 <template id="gallery-template">
 <section class="controls">
-  <label>Channel<select name="channel"><option value="">All channels</option></select></label>
-  <label>Model<input name="model" placeholder="All models"></label>
-  <label>UTC date<input type="date" name="date"></label>
-  <label>Seed<input name="seed" inputmode="numeric" placeholder="Any seed"></label>
-  <label class="lock"><input type="checkbox" id="lock"> Lock same seed</label>
-  <button id="filter" class="primary">Compare</button>
+  <label>渠道<select name="channel"><option value="">全部渠道</option></select></label>
+  <label>模型<input name="model" placeholder="全部模型"></label>
+  <label>UTC 日期<input type="date" name="date"></label>
+  <label>随机种子<input name="seed" inputmode="numeric" placeholder="任意种子"></label>
+  <label class="lock"><input type="checkbox" id="lock"> 锁定相同种子</label>
+  <button id="filter" class="primary">对比</button>
 </section>
 <div class="gallery"></div>
 </template>

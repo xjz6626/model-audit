@@ -127,7 +127,7 @@ async fn handle(
             eprintln!("admin API: {e:#}");
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error":"Request failed"})),
+                Json(json!({"error":"管理接口请求失败"})),
             )
                 .into_response()
         }
@@ -193,6 +193,11 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
     let v = match (method.as_str(), parts.as_slice()) {
         ("GET", ["breakers"]) => breaker::status(&db, &admin.cfg, slug)?,
         ("GET", ["control-log"]) => storage::control_log(&db)?,
+        ("GET", ["quotas"]) => crate::quota::list(&db, &admin.cfg)?,
+        ("POST", ["quotas", "check"]) => {
+            let handle = tokio::runtime::Handle::current();
+            handle.block_on(crate::quota::check_now(&admin.cfg))?
+        }
         ("POST", ["breakers", slug, op @ ("simulate" | "restore")]) => {
             if !admin.cfg.channels.iter().any(|c| c.slug == *slug) {
                 return Ok(None);

@@ -21,25 +21,129 @@ fn client(proxy: Option<&str>) -> Result<reqwest::Client> {
     }
     Ok(builder.build()?)
 }
-impl Notifier for Telegram {
-    async fn send(&self, body: &Value) -> Result<()> {
-        let token = std::env::var(&self.bot_token_env)
-            .with_context(|| format!("missing {}", self.bot_token_env))?;
-        ensure!(
-            !token.is_empty()
-                && (self.chat_id.is_i64() || self.chat_id.as_str().is_some_and(|s| !s.is_empty())),
-            "Telegram needs bot token and chatId"
-        );
+pub fn severity_label(s: &str) -> &'static str {
+    match s {
+        "low" => "低危",
+        "medium" => "中危",
+        "high" => "高危",
+        "critical" => "严重",
+        "recovery" => "已恢复",
+        "test" => "测试",
+        _ => "通知",
+    }
+}
+
+pub fn rule_label(rule: &str) -> &'static str {
+    match rule {
+        "MODEL_MISMATCH" => "模型不匹配",
+        "REASONING_DROPPED" => "推理内容缺失",
+        "TPS_ANOMALY_FAST" => "生成速度异常偏快",
+        "TPS_ANOMALY_SLOW" => "生成速度异常偏慢",
+        "HEADER_SHIFT" => "响应头指纹变化",
+        "ID_PREFIX_SHIFT" => "响应 ID 前缀变化",
+        "FPD_DEGRADATION" => "行为指纹疑似换模",
+        "REASONING_SHRINKING" => "推理占比大幅下降",
+        "THINKING_SHRINKING" => "思考长度大幅下降",
+        "SIGNATURE_MISSING" => "思考签名缺失",
+        "SIGNATURE_FORMAT" => "思考签名格式异常",
+        "BILLING_DROP" => "可见字节计费比下降",
+        "CACHE_COLLAPSE" => "缓存命中率骤降",
+        "TTFT_DRIFT" => "首字延迟漂移",
+        "SSE_CADENCE_SHIFT" => "流式输出节奏变化",
+        "ERROR_SCHEMA_SHIFT" => "上游错误结构变化",
+        "AVAILABILITY" => "上游可用性异常",
+        "PROBE_AVAILABILITY" => "主动探针可用性异常",
+        "PROBE_FPD" => "主动探针：指纹核验异常",
+        "PROBE_LADDER" => "主动探针：推理阶梯异常",
+        "PROBE_PELICAN" => "主动探针：鹈鹕绘图异常",
+        "PROBE_NIAH" => "主动探针：长上下文召回异常",
+        "PROBE_CACHE" => "主动探针：缓存命中异常",
+        "PROBE_FIDELITY" => "主动探针：工具保真度异常",
+        "PROBE_BILLING" => "主动探针：计费用量异常",
+        "QUOTA_5H_HIGH" => "5小时配额告警",
+        "QUOTA_7D_HIGH" => "7天配额告警",
+        "OPEN" => "熔断器开启",
+        "REOPEN" => "熔断器重新开启",
+        "HALF_OPEN" => "熔断器半开探测",
+        "CLOSED" => "熔断器恢复关闭",
+        "DRY_RUN" => "熔断演练记录",
+        "BLOCKED_LAST_CHANNEL" => "保护拦截：最后可用渠道",
+        "MANUAL_OVERRIDE" => "人工修改，已暂停自动熔断",
+        "MANUAL_RESTORE" => "已手动恢复渠道",
+        "WRITE_FAILED" => "New API 写入校验失败",
+        "PROBE_BLOCKED" => "自动恢复探针受策略限制",
+        "ALREADY_DISABLED" => "渠道已处于禁用状态",
+        "MODEL_AUDIT" => "模型审计系统",
+        _ => "告警事件",
+    }
+}
+
+fn localize_message(msg: &str) -> String {
+    match msg {
+        "Recovered" => "异常已恢复".to_owned(),
+        "Cooldown elapsed" => "冷却时间结束，开始半开探测".to_owned(),
+        "Manual simulation" => "手动触发熔断演练".to_owned(),
+        "Restore preview" => "渠道恢复预览".to_owned(),
+        "New API write or verification failed" => "New API 写入或回读校验失败".to_owned(),
+        "Remote priority or status changed. Automatic control paused." => {
+            "检测到远端优先级或状态被人工修改，自动控制已暂停".to_owned()
+        }
+        "Automatic probe blocked by autoPaid or autoDeep" => {
+            "自动恢复探针受 autoPaid 或 autoDeep 策略限制".to_owned()
+        }
+        "MANUAL_RESTORE" => "已手动恢复渠道原始配置".to_owned(),
+        "CLOSED" => "恢复探测连续通过，已自动恢复渠道".to_owned(),
+        _ if msg.starts_with("FamilyMismatch ") => {
+            msg.replacen("FamilyMismatch ", "模型系列不匹配 ", 1)
+        }
+        _ if msg.starts_with("TierMismatch ") => {
+            msg.replacen("TierMismatch ", "模型档位不匹配 ", 1)
+        }
+        "Recovery probe PASS" => "恢复探测通过".into(),
+        "Recovery probe FAIL" => "恢复探测失败".into(),
+        "Recovery probe DEGRADED" => "恢复探测降级".into(),
+        _ if msg.starts_with("Probe FAIL ") => msg.replacen("Probe FAIL ", "主动探针失败 ", 1),
+        _ if msg.starts_with("Sustained low health ") => {
+            msg.replacen("Sustained low health ", "健康分持续偏低 ", 1)
+        }
+        _ if msg.starts_with("Recovery probe ") => {
+            msg.replacen("Recovery probe ", "恢复探测结果：", 1)
+        }
+        _ => msg.to_owned(),
+    }
+}
+
+impl Telegram {
+    fn payload(&self, body: &Value) -> Value {
+        let severity = body["severity"].as_str().unwrap_or("info");
+        let channel = body["channelSlug"].as_str().unwrap_or("front");
+        let channel_display = if channel == "front" {
+            "主入口 (front)"
+        } else {
+            channel
+        };
+        let model = body["model"].as_str().unwrap_or("-");
+        let model_display = if model == "breaker" {
+            "熔断器 (breaker)"
+        } else {
+            model
+        };
+        let rule = body["type"].as_str().unwrap_or("EVENT");
+        let msg = localize_message(body["message"].as_str().unwrap_or("-"));
         let mut text = format!(
-            "[{}] {} / {}\n{} · {}",
-            body["severity"].as_str().unwrap(),
-            body["channelSlug"].as_str().unwrap_or("front"),
-            body["model"].as_str().unwrap(),
-            body["type"].as_str().unwrap(),
-            body["message"].as_str().unwrap()
+            "【{}】{} / {}\n规则：{} ({})\n详情：{}",
+            severity_label(severity),
+            channel_display,
+            model_display,
+            rule_label(rule),
+            rule,
+            msg
         );
         if let Some(n) = body["occurrences"].as_u64().filter(|n| *n > 1) {
-            text.push_str(&format!(" (×{n})"));
+            text.push_str(&format!("（累计 {n} 次）"));
+        }
+        if let Some(ts) = body["ts"].as_str().filter(|s| !s.is_empty()) {
+            text.push_str(&format!("\n时间：{} (UTC+8)", crate::config::bjt(ts)));
         }
         let mut payload = json!({"chat_id":self.chat_id});
         if let Some(mode) = &self.parse_mode {
@@ -61,6 +165,20 @@ impl Notifier for Telegram {
             }
         }
         payload["text"] = json!(text);
+        payload
+    }
+}
+
+impl Notifier for Telegram {
+    async fn send(&self, body: &Value) -> Result<()> {
+        let token = std::env::var(&self.bot_token_env)
+            .with_context(|| format!("missing {}", self.bot_token_env))?;
+        ensure!(
+            !token.is_empty()
+                && (self.chat_id.is_i64() || self.chat_id.as_str().is_some_and(|s| !s.is_empty())),
+            "Telegram 需要机器人令牌和 chatId"
+        );
+        let payload = self.payload(body);
         let url = format!(
             "{}/bot{token}/sendMessage",
             self.api_base.trim_end_matches('/')
@@ -82,7 +200,7 @@ impl Notifier for Telegram {
                 .await
                 .map_err(reqwest::Error::without_url)?["ok"]
                 == true,
-            "Telegram rejected delivery"
+            "Telegram 拒绝投递"
         );
         Ok(())
     }
@@ -100,7 +218,7 @@ impl Notifier for Webhook {
     }
 }
 pub async fn test(cfg: &Notifications) -> Result<()> {
-    cfg.telegram.send(&json!({"severity":"test","type":"MODEL_AUDIT","model":"v3","message":"Telegram delivery test"})).await
+    cfg.telegram.send(&json!({"severity":"test","type":"MODEL_AUDIT","model":"v3","ts":crate::config::now(),"message":"Telegram 中文告警通道测试成功 (delivery test)"})).await
 }
 
 pub fn enqueue(
@@ -118,7 +236,11 @@ pub fn enqueue(
         Severity::Recovery => (0, i64::MAX),
     };
     let event: Value = serde_json::from_str(payload)?;
-    let identity = if severity == Severity::Recovery {
+    let event_type = event["type"].as_str().unwrap_or_default();
+    let identity = if event_type.starts_with("QUOTA_") {
+        // SQLite 可在已恢复事件清理后复用行号，旧通知可能仍在重试。
+        format!("quota:{id}:{}:{}", event["severity"], event["ts"])
+    } else if severity == Severity::Recovery {
         format!("recovered:{id}")
     } else {
         json!([event["channelSlug"], event["model"], event["type"]]).to_string()
@@ -151,6 +273,25 @@ pub fn enqueue(
         )?;
     }
     Ok(())
+}
+
+pub fn cancel_pending(
+    db: &Connection,
+    channel_slug: Option<&str>,
+    model: &str,
+    rule: &str,
+    now: i64,
+) -> Result<bool> {
+    let identity = json!([channel_slug, model, rule]).to_string();
+    let mut cancelled = 0;
+    for dest in ["telegram", "webhook"] {
+        let key = format!("{dest}:{identity}:900");
+        cancelled += db.execute(
+            "DELETE FROM notification_outbox WHERE dedup_key=?1 AND sent_at IS NULL AND next_attempt>?2",
+            params![key, now],
+        )?;
+    }
+    Ok(cancelled > 0)
 }
 
 struct Delivery {
@@ -274,4 +415,39 @@ async fn severity_windows_and_backoff() {
     send(3, Recovery, now);
     send(3, Recovery, now + 1);
     assert_eq!(count(), 4);
+    // Transient Medium alert recovered before its 15m merge delay is cancelled cleanly.
+    enqueue(
+        &db,
+        &cfg.notifications,
+        9,
+        Medium,
+        r#"{"channelSlug":"magpie-codex","model":"gpt-6.3-astra","type":"REASONING_DROPPED"}"#,
+        now,
+    )
+    .unwrap();
+    assert_eq!(count(), 5);
+    assert!(cancel_pending(&db, Some("magpie-codex"), "gpt-6.3-astra", "REASONING_DROPPED", now + 60).unwrap());
+    assert_eq!(count(), 4);
+}
+
+#[test]
+fn telegram_modes_preserve_chinese_and_escape_dynamic_fields() -> Result<()> {
+    let mut tg = crate::config::parse_config("{}")?.notifications.telegram;
+    let body = json!({"type":"QUOTA_5H_HIGH","severity":"high","channelSlug":"a_b","message":"恢复 <&> [x]!\\."});
+    let plain = tg.payload(&body);
+    assert!(plain.get("parse_mode").is_none());
+    assert!(plain["text"].as_str().unwrap().contains("恢复 <&> [x]!\\."));
+    tg.parse_mode = Some("HTML".into());
+    assert!(
+        tg.payload(&body)["text"]
+            .as_str()
+            .unwrap()
+            .contains("恢复 &lt;&amp;&gt; [x]!\\.")
+    );
+    tg.parse_mode = Some("MarkdownV2".into());
+    let md = tg.payload(&body);
+    let text = md["text"].as_str().unwrap();
+    assert!(text.contains(r"恢复 <&\> \[x\]\!\\\."));
+    assert!(text.contains(r"a\_b") && text.contains(r"QUOTA\_5H\_HIGH"));
+    Ok(())
 }

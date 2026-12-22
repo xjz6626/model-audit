@@ -7,6 +7,7 @@ mod identity;
 mod notify;
 mod probes;
 mod proxy;
+mod quota;
 mod scheduler;
 mod storage;
 mod types;

@@ -30,6 +30,7 @@ fn group(rule: AlertType) -> (usize, &'static str) {
         CacheCollapse => (4, "cache"),
         Availability | ProbeAvailability => (5, "availability"),
         TtftDrift | TpsAnomalyFast | TpsAnomalySlow | SseCadenceShift => (5, "speed"),
+        Quota5hHigh | Quota7dHigh => (5, "quota"),
     }
 }
 
@@ -49,6 +50,9 @@ pub fn score(
     let mut penalties = BTreeMap::new();
     let mut confirmed = false;
     for (kind, level, age_seconds) in active {
+        if matches!(kind, Quota5hHigh | Quota7dHigh) {
+            continue;
+        }
         let freshness = 2f64.powf(-age_seconds.max(0) as f64 / 3600.);
         let (dim, corr) = group(kind);
         covered[dim] = true;
@@ -68,6 +72,9 @@ pub fn score(
         *p = p.max(severity * confidence * freshness);
     }
     for (kind, points, age) in probes {
+        if matches!(kind, Quota5hHigh | Quota7dHigh) {
+            continue;
+        }
         let (dim, corr) = group(kind);
         covered[dim] = true;
         let p = penalties.entry((dim, corr)).or_insert(0.);
@@ -125,4 +132,17 @@ fn coverage_cap_and_correlation() {
     r.alerts
         .push(Alert::new(ModelMismatch, Critical, String::new()));
     assert_eq!(score(&r, 0)["score"], 29);
+}
+
+#[test]
+fn quotas_leave_score_and_coverage_unchanged() {
+    let r = Audit::default();
+    assert_eq!(
+        score(&r, [], []),
+        score(
+            &r,
+            [(Quota5hHigh, High, 0), (Quota7dHigh, Critical, 0)],
+            [(Quota7dHigh, 0., 0)]
+        )
+    );
 }
