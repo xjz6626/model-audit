@@ -108,7 +108,39 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 - 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
 - 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
-管理页面包含 Overview、Channels、Trends、Alerts 和 Baselines。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+管理页面包含 Overview、Channels、Trends、Alerts、Baselines、Probes 和 Gallery。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+
+## 主动探针
+
+```sh
+./model-audit probe suite --channel local-codex --tier quick --seed 42
+./model-audit probe ladder --channels front,local-codex --model gpt-4.1 --tier standard --seed 7
+./model-audit probe niah --context 8192
+./model-audit probe pelican --seed 0
+```
+
+可选 `fpd`、`ladder`、`pelican`、`niah`、`cache`、`fidelity`、`billing` 或 `suite`。默认使用 `front`、`quick`、种子 0。每个渠道输出一行 JSON。渠道可指定 `model` 和 `protocol`（`responses`、`chat`、`anthropic`、`gemini`），否则按 provider、模型和 defaults 选择。密钥优先读取渠道的 `apiKeyEnv`，再读取环境变量或工作目录 .env 中的 `MODEL_AUDIT_API_KEY`。主动请求直连上游，证据参与健康评分与通知，提示词仅保存哈希，不更新被动基线。
+
+- ladder 的 quick、standard、deep 分别发送 3、9、18 次请求。niah 的三个档位依次覆盖 16k、16k + 64k、16k + 64k + 128k，quick 支持 `--context 256..131072`。cache 统一按所有渠道中最大的 `minCacheTokens` 加 256 生成前缀，最少 2304 个词。
+- pelican 的种子 0 或 `--canonical` 使用原始题目，非零种子生成变体。Gallery 可锁定种子对比不同渠道和日期。原图、白名单重建的预览和评分分别存放在 `data/artifacts/pelican/YYYY-MM-DD/`。原图仅归档。预览拒绝超过 256 KiB、2000 个元素或 20000 条路径命令的 SVG。
+- fpd 内置 Rust 分词差分。检测到 lmfpd 时，非 Gemini 渠道还会通过临时本机计量端点运行行为核验，默认开启 tokenizer，可用 `--tokenizer=false` 关闭外部 tokenizer。差分参考为 o200k 和 cl100k。其他词表的差异也会影响结果。默认构建使用预校准样本和输出词数或字符数估计，`cargo build --release --features tiktoken-rs` 可开启输出精确分词。Claude 签名回放仅在内存中保存思考和签名块。
+- 同一工作目录的 CLI 和服务共用串行执行锁及 UTC 日预算。按 UTF-8 字节上界、协议开销和最大输出预留，超额标记 `SKIPPED_BUDGET`。完成后按上游用量结算，缺失的用量和中断的在途请求保留预留额。默认每百万输入、输出 token 的估算单价为 5、25 美元。请按实际收费在渠道或 probes 下配置 `inputPerMillion` 和 `outputPerMillion`。免费渠道只计 token。
+- 服务默认没有定时任务。以下配置每小时对免费渠道执行一次快速测试。付费和 deep 自动执行分别受 `autoPaid`、`autoDeep` 控制，默认均关闭。
+
+```json
+{
+  "probes": {
+    "dailyTokens": 2000000,
+    "dailyCost": 50,
+    "timeoutSeconds": 120,
+    "schedules": [
+      {"everySeconds": 3600, "request": {"channel": "local-codex", "probe": "ladder", "seed": 42}}
+    ]
+  }
+}
+```
+
+管理 API 前缀为 `/api/v3`。POST `/probes/estimate` 与 `/probes/run` 使用上例中的 request 对象，还可传 model、tier、context、canonical、tokenizer。后者返回 runId。GET `/probes` 查看队列与历史，GET `/probes/{id}` 查看评分与样本，POST `/probes/{id}/cancel` 取消。GET `/gallery` 支持 channel、model、seed、date（UTC YYYY-MM-DD）过滤。GET `/artifacts/{id}/preview` 仅返回通过哈希校验的安全预览。
 
 ## CLI 和 lmfpd
 

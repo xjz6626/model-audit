@@ -16,6 +16,9 @@ use tokio::process::Command;
 
 const ENTRIES: [&str; 3] = ["bin/fpd.js", "node_modules/lmfpd/bin/fpd.js", "cli/fpd.ts"];
 
+pub fn available(cfg: &ServerConfig) -> bool {
+    entry(&cfg.lm_detector_dir).is_some()
+}
 fn entry(dir: &Path) -> Option<PathBuf> {
     ENTRIES.iter().map(|p| dir.join(p)).find(|p| p.is_file())
 }
@@ -148,6 +151,7 @@ pub async fn verify(
         .with_context(|| format!("未找到 lm-detector / lmfpd 入口: {}", dir.display()))?
         .canonicalize()?;
     let key = match channel {
+        Some(c) if trigger == "probe" => crate::probes::channel_key(c)?,
         Some(c) => std::env::var(
             c.api_key_env
                 .as_ref()
@@ -263,6 +267,10 @@ pub async fn verify(
         &raw,
         &stderr,
     );
+    if trigger == "probe" {
+        record.raw_output_file = None;
+        return Ok(record);
+    }
     crate::storage::verification(cfg, &record)?;
     let _lock = config::lock()?;
     fs::create_dir_all(RUNS)?;
@@ -366,4 +374,102 @@ pub async fn update(cfg: &ServerConfig) -> Result<()> {
         dest.display()
     );
     Ok(())
+}
+
+// lmfpd controls its own call count. Route only its active probe through a
+// short-lived, metered loopback endpoint, outside the passive proxy.
+use crate::probes::Usage;
+pub const PROBE_LIMIT: Usage = Usage {
+    input: 65536,
+    output: 16384,
+};
+pub async fn bounded(
+    cfg: &ServerConfig,
+    provider: Provider,
+    model: &str,
+    tokenizer: bool,
+    channel: Option<&crate::types::ChannelConfig>,
+    client: &reqwest::Client,
+    key: &str,
+) -> Result<(VerifyRecord, Usage)> {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::Arc;
+    let address = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let secret = format!("{:032x}", rand::random::<u128>());
+    let base = format!("http://{}/{secret}", address.local_addr()?);
+    let path = match provider {
+        Provider::CcAws => "/v1/messages",
+        Provider::GrokRelay => "/v1/chat/completions",
+        _ => "/v1/responses",
+    };
+    let url = channel
+        .map_or(&cfg.upstream, |c| &c.upstream)
+        .trim_end_matches('/');
+    let upstream = format!("{}{path}", url.strip_suffix("/v1").unwrap_or(url));
+    let usage = Arc::new(tokio::sync::Mutex::new(Usage::default()));
+    let meter = usage.clone();
+    let key = key.to_string();
+    let client = client.clone();
+    let app = Router::new().route(
+        &format!("/{secret}{path}"),
+        post(move |Json(mut body): Json<Value>| async move {
+            let mut spent = meter.lock().await;
+            let input = body.to_string().len() as u64 + 512;
+            let cap = match provider {
+                Provider::CcAws => "max_tokens",
+                Provider::GrokRelay if body.get("max_completion_tokens").is_none() => "max_tokens",
+                Provider::GrokRelay => "max_completion_tokens",
+                _ => "max_output_tokens",
+            };
+            let output = body[cap].as_u64().unwrap_or(512);
+            if !body.is_object()
+                || body["stream"] == true
+                || input > PROBE_LIMIT.input - spent.input
+                || output > PROBE_LIMIT.output - spent.output
+            {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            body[cap] = json!(output);
+            spent.input += input;
+            spent.output += output;
+            let req = client.post(upstream).json(&body);
+            let req = if provider == Provider::CcAws {
+                req.header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                req.bearer_auth(key)
+            };
+            let res = req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let status = res.status();
+            let data = res
+                .json::<Value>()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let u = &data["usage"];
+            if let Some(n) = u["input_tokens"].as_u64().or(u["prompt_tokens"].as_u64()) {
+                let n = n
+                    .saturating_add(u["cache_read_input_tokens"].as_u64().unwrap_or(0))
+                    .saturating_add(u["cache_creation_input_tokens"].as_u64().unwrap_or(0));
+                spent.input -= input.saturating_sub(n);
+            }
+            if let Some(n) = u["output_tokens"]
+                .as_u64()
+                .or(u["completion_tokens"].as_u64())
+            {
+                spent.output -= output.saturating_sub(n)
+            }
+            Ok((status, Json(data)))
+        }),
+    );
+    let mut local = cfg.clone();
+    local.upstream = base.clone();
+    let mut channel = channel.cloned();
+    if let Some(c) = &mut channel {
+        c.upstream = base
+    }
+    let record = tokio::select! {
+        res=axum::serve(address,app)=>{res?;bail!("lmfpd listener stopped")},
+        r=verify(&local,provider,Some(model),1,tokenizer,"probe",channel.as_ref())=>r?
+    };
+    Ok((record, *usage.lock().await))
 }

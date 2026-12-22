@@ -53,6 +53,14 @@ pub enum AlertType {
     SseCadenceShift,
     ErrorSchemaShift,
     Availability,
+    ProbeAvailability,
+    ProbeFpd,
+    ProbeLadder,
+    ProbePelican,
+    ProbeNiah,
+    ProbeCache,
+    ProbeFidelity,
+    ProbeBilling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +233,7 @@ pub struct VerifyRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
+    pub probes: crate::scheduler::Settings,
     pub channels: Vec<ChannelConfig>,
     pub downstream: Listener,
     pub admin: Listener,
@@ -310,6 +319,11 @@ pub struct Listener {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelConfig {
+    pub protocol: Option<Protocol>,
+    pub model: Option<String>,
+    pub min_cache_tokens: Option<usize>,
+    pub input_per_million: Option<f64>,
+    pub output_per_million: Option<f64>,
     pub slug: String,
     pub upstream: String,
     pub provider: Option<String>,

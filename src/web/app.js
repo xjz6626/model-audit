@@ -56,6 +56,11 @@ async function refresh() {
   $('h1').textContent = tab
   $('nav').innerHTML = tabs.map(t=>'<a href="#'+t+'" '+(tab===t?'aria-current="page"':'')+'>'+t+'</a>').join('')
   select.hidden = tab!=='Trends'
+  view.onclick=null
+  if(tab==='Probes'||tab==='Gallery'){
+    await activeTab(tab,id)
+    return
+  }
   let html='', perform
   if (tab==='Overview') {
     const [metrics,channels,audits]=await Promise.all(['metrics','channels','audits'].map(p=>api(p)))
@@ -96,6 +101,9 @@ async function refresh() {
     e.target.disabled=true
     try {await perform(Number(i));await refresh()}catch(err){fail(err);e.target.disabled=false}
   }
+  synced()
+}
+function synced(){
   $('#error').textContent=''
   $('#sync').textContent=new Date().toLocaleTimeString()
   $('form').hidden=true
@@ -104,5 +112,119 @@ function fail(e){$('#error').textContent=e.message;$('#sync').textContent='Pause
 const load=()=>refresh().catch(fail)
 $('form').onsubmit=e=>{e.preventDefault();token=$('input').value;$('input').value='';load()}
 $('#refresh').onclick=select.onchange=window.onhashchange=load
-setInterval(()=>{if(!document.hidden && $('form').hidden)load()},15000)
+setInterval(()=>{
+  if(document.hidden || !$('form').hidden)return
+  if(location.hash==='#Probes')queue(generation).catch(fail)
+  else if(location.hash!=='#Gallery')load()
+},15000)
+setInterval(()=>{if(!document.hidden&&location.hash==='#Probes'&&$('form').hidden)queue(generation).catch(fail)},2000)
+
+let selectedRun, estimateVersion=0, galleryVersion=0
+const input=name=>view.querySelector('[name="'+name+'"]')
+const active=r=>['QUEUED','RUNNING','CANCELLING'].includes(r.status)
+async function activeTab(tab,id){
+  const channels=await api('channels')
+  if(id!==generation)return
+  view.replaceChildren($('#'+tab.toLowerCase()+'-template').content.cloneNode(true))
+  for(const c of channels)input('channel').add(new Option(c.slug,c.slug))
+  if(tab==='Probes'){
+    const request=()=>{
+      const probe=input('probe').value,tier=input('tier').value
+      const context=['niah','suite'].includes(probe)&&tier==='quick'
+      input('context').parentNode.hidden=!context
+      return {probe,tier,channel:input('channel').value,model:input('model').value.trim()||null,
+        seed:Number(input('seed').value),context:context&&input('context').value?Number(input('context').value):null}
+    }
+    const estimate=async()=>{
+      const version=++estimateVersion
+      const body=request()
+      $('#run').disabled=true
+      if(!input('seed').checkValidity()||body.context!==null&&!input('context').checkValidity()){
+        $('output').textContent='Enter a valid seed and context size.'
+        return
+      }
+      const e=await api('probes/estimate',body)
+      if(id!==generation||version!==estimateVersion)return
+      $('output').textContent=e.model+' · '+e.protocol+' · '+e.calls+' calls'+(e.externalFpd?' + lmfpd':'')+
+        ' · up to '+e.tokens.toLocaleString()+' tokens · $'+e.cost.toFixed(4)+
+        (['pelican','suite'].includes(body.probe)?(body.seed?' · seeded SVG':' · canonical SVG'):'')
+      $('#run').disabled=false
+    }
+    $('.controls').oninput=()=>estimate().catch(fail)
+    $('#run').onclick=async e=>{
+      e.target.disabled=true
+      try{
+        selectedRun=(await api('probes/run',request())).runId
+        await queue(id)
+      }catch(err){fail(err)}finally{e.target.disabled=false}
+    }
+    await Promise.all([estimate(),queue(id)])
+  }else{
+    $('h1').textContent='Pelican SVG Gallery'
+    $('#filter').onclick=()=>gallery(id).catch(fail)
+    $('#lock').onchange=()=>gallery(id).catch(fail)
+    await gallery(id)
+  }
+  if(id===generation)synced()
+}
+async function queue(id){
+  if(!$('#queue'))return
+  const runs=await api('probes')
+  if(id!==generation)return
+  $('#queue').innerHTML=table('Queue and recent runs',['Run','Started','Probe','Channel','Model','Seed','Status','Score','Cost'],
+    runs.map(r=>[r.runId,time(r.ts),r.probe,r.channel,r.model,r.seedText,r.status,r.score,r.cost==null?'—':'$'+r.cost.toFixed(4)]),
+    'No runs yet. Choose a probe and channel above.',i=>action('Inspect',i)+(active(runs[i])?' '+action('Cancel',i+runs.length):''))
+  $('#queue').onclick=async e=>{
+    const i=Number(e.target.dataset.index)
+    if(!Number.isInteger(i))return
+    selectedRun=runs[i%runs.length].runId
+    try{
+      if(i>=runs.length)await api('probes/'+selectedRun+'/cancel',{})
+      await inspect(id,selectedRun)
+    }catch(err){fail(err)}
+  }
+  if(selectedRun)await inspect(id,selectedRun)
+  if(id===generation)$('#sync').textContent=new Date().toLocaleTimeString()
+}
+async function inspect(id,run){
+  const data=await api('probes/'+run)
+  if(id!==generation||run!==selectedRun)return
+  $('#result').hidden=false
+  $('#result h2').textContent='Run '+run+' · '+data.status
+  $('#result pre').textContent=JSON.stringify(data,null,2)
+}
+async function gallery(id){
+  const version=++galleryVersion
+  const query=new URLSearchParams()
+  const lock=$('#lock').checked
+  for(const k of ['channel','model','date','seed'])if(input(k).value)query.set(k,input(k).value)
+  let rows=await api('gallery?'+query)
+  if(id!==generation||version!==galleryVersion)return
+  if(lock&&rows.length&&!query.has('seed')){
+    input('seed').value=rows[0].seed
+    return gallery(id)
+  }
+  const caps={validity:15,complete:10,richness:10,wheels:15,frame:10,anatomy:20,composition:10,constraints:10}
+  const grid=$('.gallery')
+  grid.innerHTML=rows.map(r=>'<article><div class="bar"><strong>'+esc(r.channel)+'</strong><b>'+r.score+'/100</b></div>'+
+    esc(r.model)+' · '+esc(time(r.ts))+'<br>Seed '+esc(r.seed)+' · Run '+r.runId+
+    '<img loading="lazy" alt="Sanitized pelican SVG">'+Object.entries(caps).map(([name,max])=>
+      '<div class="metric">'+name+'<progress max="'+max+'" value="'+r.breakdown[name]+'"></progress>'+r.breakdown[name]+'/'+max+'</div>').join('')+'</article>').join('')||
+    '<section><h2>No matching SVGs</h2><p>Run the pelican probe to add a comparison.</p></section>'
+  const images=grid.querySelectorAll('img')
+  for(const [i,row] of rows.entries()){
+    const src='/api/v3/artifacts/'+row.artifactId+'/preview'
+    const img=images[i]
+    if(!token){img.src=src;continue}
+    const res=await fetch(src,{headers:{Authorization:'Bearer '+token}})
+    if(!res.ok)throw Error('Preview HTTP '+res.status)
+    const blob=await res.blob()
+    if(id!==generation||version!==galleryVersion)return
+    img.loading='eager'
+    const url=URL.createObjectURL(blob)
+    img.onload=img.onerror=()=>URL.revokeObjectURL(url)
+    img.src=url
+  }
+  synced()
+}
 load()

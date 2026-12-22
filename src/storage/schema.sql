@@ -24,3 +24,7 @@ CREATE INDEX IF NOT EXISTS snapshot_audit ON health_snapshots(audit_id);
 CREATE INDEX IF NOT EXISTS samples_run ON probe_samples(run_id);
 CREATE INDEX IF NOT EXISTS incident_lookup ON incidents(channel_slug, model, state);
 CREATE INDEX IF NOT EXISTS audit_errors ON audits(error_schema) WHERE error_schema IS NOT NULL;
+CREATE TABLE IF NOT EXISTS probe_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT NULL,cost REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS probe_schedule(name TEXT PRIMARY KEY,next_run INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS probe_evidence ON evidence(channel_slug,model,rule_id,id) WHERE source='probe';
+CREATE INDEX IF NOT EXISTS probe_tail ON probe_runs(source,id);

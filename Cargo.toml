@@ -6,6 +6,12 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+quick-xml = "0.38"
+svgtypes = "0.15"
+rand = "0.9"
+rand_chacha = "0.9"
+tokio-util = "0.7"
+tiktoken-rs = { version = "0.9", optional = true }
 anyhow = "1"
 async-stream = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

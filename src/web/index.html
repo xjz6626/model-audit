@@ -24,5 +24,30 @@
 <p id="error" role="alert"></p>
 <div id="view"></div>
 </main>
+<template id="probes-template">
+<section class="controls">
+  <label>Probe<select name="probe"><option>pelican</option><option>suite</option><option>fpd</option><option>ladder</option><option>niah</option><option>cache</option><option>fidelity</option><option>billing</option></select></label>
+  <label>Channel<select name="channel"></select></label>
+  <label>Model<input name="model" placeholder="Channel default" maxlength="256"></label>
+  <label>Tier<select name="tier"><option>quick</option><option>standard</option><option>deep</option></select></label>
+  <label>Seed<input name="seed" type="number" min="0" max="9007199254740991" value="0" required></label>
+  <label hidden>Context<input name="context" type="number" min="256" max="131072" placeholder="16384"></label>
+  <button class="primary" id="run" disabled>Run probe</button>
+  <output aria-live="polite"></output>
+</section>
+<div id="queue"></div>
+<section id="result" hidden><h2></h2><pre></pre></section>
+</template>
+<template id="gallery-template">
+<section class="controls">
+  <label>Channel<select name="channel"><option value="">All channels</option></select></label>
+  <label>Model<input name="model" placeholder="All models"></label>
+  <label>UTC date<input type="date" name="date"></label>
+  <label>Seed<input name="seed" inputmode="numeric" placeholder="Any seed"></label>
+  <label class="lock"><input type="checkbox" id="lock"> Lock same seed</label>
+  <button id="filter" class="primary">Compare</button>
+</section>
+<div class="gallery"></div>
+</template>
 </body>
 </html>

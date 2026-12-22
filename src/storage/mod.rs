@@ -222,7 +222,10 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         "INSERT INTO audit_features VALUES(?,?)",
         params![id, serde_json::to_string(&features)?],
     )?;
-    incidents(db, cfg, r, &model)?;
+    incidents(db, cfg, r, &model, None)?;
+    snapshot(db, r, &model, Some(id))
+}
+fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<()> {
     let mut active = vec![];
     let mut stmt = db.prepare_cached(
         "SELECT rule_id,severity,unixepoch()-unixepoch(updated_at) FROM incidents
@@ -234,7 +237,21 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         let severity = serde_json::from_value(json!(row.get::<_, String>(1)?))?;
         active.push((kind, severity, row.get::<_, i64>(2)?));
     }
-    let mut score = health::score(r, active);
+    let mut observed = vec![];
+    let mut stmt = db.prepare(
+        "SELECT rule_id,json_extract(payload,'$.score'),unixepoch()-unixepoch(ts)
+        FROM evidence WHERE id IN (
+          SELECT max(id) FROM evidence WHERE source='probe' AND channel_slug IS ? AND model=?
+            AND unixepoch(ts)>unixepoch()-21600 AND json_extract(payload,'$.score') IS NOT NULL
+          GROUP BY rule_id
+        )",
+    )?;
+    let mut rows = stmt.query(params![r.channel_slug, model])?;
+    while let Some(row) = rows.next()? {
+        let kind = serde_json::from_value(json!(row.get::<_, String>(0)?))?;
+        observed.push((kind, row.get::<_, f64>(1)?, row.get::<_, i64>(2)?));
+    }
+    let mut score = health::score(r, active, observed);
     score["ts"] = json!(r.ts);
     score["model"] = json!(model);
     score["channelSlug"] = json!(r.channel_slug);
@@ -268,7 +285,13 @@ fn observed(rule: &str, r: &Audit) -> bool {
         _ => true,
     }
 }
-fn incidents(db: &Connection, cfg: &ServerConfig, r: &Audit, model: &str) -> Result<()> {
+fn incidents(
+    db: &Connection,
+    cfg: &ServerConfig,
+    r: &Audit,
+    model: &str,
+    probe_rule: Option<&str>,
+) -> Result<()> {
     let now = Utc::now().timestamp();
     for a in &r.alerts {
         let rule = json!(a.kind);
@@ -301,9 +324,11 @@ fn incidents(db: &Connection, cfg: &ServerConfig, r: &Audit, model: &str) -> Res
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, rule) in open {
-            if (rule == "FPD_DEGRADATION") != (r.source == AuditSource::Probe)
-                || !observed(&rule, r)
-                || r.alerts.iter().any(|a| json!(a.kind) == rule)
+            let same_source = match probe_rule {
+                Some(current) => rule == current,
+                None => !rule.starts_with("PROBE_") && rule != "FPD_DEGRADATION",
+            };
+            if !same_source || !observed(&rule, r) || r.alerts.iter().any(|a| json!(a.kind) == rule)
             {
                 continue;
             }
@@ -323,6 +348,51 @@ fn incidents(db: &Connection, cfg: &ServerConfig, r: &Audit, model: &str) -> Res
         }
     }
     Ok(())
+}
+
+pub fn probe_result(
+    db: &Connection,
+    cfg: &ServerConfig,
+    id: i64,
+    channel: &str,
+    model: &str,
+    kind: AlertType,
+    g: &crate::probes::Grade,
+) -> Result<()> {
+    let model = identity::canonical(model);
+    let rule = json!(kind);
+    let mut r = Audit {
+        source: AuditSource::Probe,
+        channel_slug: (channel != "front").then(|| channel.into()),
+        ts: config::now(),
+        completed: g.status == "PASS",
+        ..Default::default()
+    };
+    db.execute("INSERT INTO evidence(ts,source,channel_slug,model,rule_id,payload) VALUES(?,'probe',?,?,?,?)",params![r.ts,r.channel_slug,model,rule.as_str(),json!({"runId":id,"status":g.status,"score":(g.status!="INCONCLUSIVE").then_some(g.score),"details":g.details}).to_string()])?;
+    if matches!(g.status, "FAIL" | "DEGRADED") {
+        r.alerts.push(Alert::new(
+            kind,
+            if g.status == "FAIL" {
+                Severity::High
+            } else {
+                Severity::Medium
+            },
+            format!(
+                "{} {} ({}/100), run {id}",
+                rule.as_str().unwrap(),
+                g.status,
+                g.score
+            ),
+        ));
+    }
+    incidents(db, cfg, &r, &model, rule.as_str())?;
+    // Preserve the latest measured passive coverage when an active grade arrives.
+    if let Some(data)=values(db,"SELECT payload FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND unixepoch(ts)>unixepoch()-21600 ORDER BY id DESC LIMIT 1",params![r.channel_slug,model])?.pop(){
+        let mut latest:Audit=serde_json::from_value(data)?;
+        latest.ts=r.ts;
+        return snapshot(db,&latest,&model,None)
+    }
+    snapshot(db, &r, &model, None)
 }
 
 pub fn verification(cfg: &ServerConfig, v: &VerifyRecord) -> Result<()> {
@@ -346,7 +416,13 @@ pub fn verification(cfg: &ServerConfig, v: &VerifyRecord) -> Result<()> {
             v.verdict_note.clone(),
         ));
     }
-    incidents(&tx, cfg, &r, &identity::canonical(&v.requested_model))?;
+    incidents(
+        &tx,
+        cfg,
+        &r,
+        &identity::canonical(&v.requested_model),
+        Some("FPD_DEGRADATION"),
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -447,9 +523,17 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
     let cutoff = Utc::now().timestamp() - i64::from(days.max(1)) * 86400;
     let tx = db.transaction()?;
     let mut n = 0;
+    n+=tx.execute("DELETE FROM probe_runs WHERE unixepoch(ts)<? AND id NOT IN (SELECT id FROM scheduled_jobs)",[cutoff])?;
+    n += tx.execute(
+        "DELETE FROM health_snapshots WHERE audit_id IS NULL AND unixepoch(ts)<?",
+        [cutoff],
+    )?;
+    tx.execute(
+        "DELETE FROM probe_budget WHERE day < date('now','-2 days')",
+        [],
+    )?;
     for table in [
         "audits",
-        "probe_runs",
         "evidence",
         "live_baselines",
         "control_log",
@@ -474,7 +558,11 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
         for (table, filter, order) in [
             ("audits", "1", "ts"),
             ("evidence", "1", "ts"),
-            ("probe_runs", "1", "ts"),
+            (
+                "probe_runs",
+                "id NOT IN (SELECT id FROM scheduled_jobs)",
+                "ts",
+            ),
             ("notification_outbox", "sent_at IS NOT NULL", "created_at"),
             ("incidents", "state='recovered'", "updated_at"),
             ("live_baselines", "1", "ts"),

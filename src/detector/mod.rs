@@ -137,6 +137,7 @@ impl Sample {
                 "r/v",
                 r.reasoning_tokens.map(|n| n as f64 / visible.max(1) as f64),
             );
+            metric("reasoningTokens", r.reasoning_tokens.map(|v| v as f64));
             metric("thinking", Some(r.thinking_chars as f64));
         }
         if visible > 0 && r.tool_argument_bytes == 0 {

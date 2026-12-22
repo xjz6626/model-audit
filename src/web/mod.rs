@@ -1,4 +1,8 @@
-use crate::{storage, types::ServerConfig};
+use crate::{
+    probes::{ProbeRunner, Request},
+    scheduler, storage,
+    types::ServerConfig,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -81,6 +85,37 @@ async fn handle(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if method == Method::GET
+        && let Some(id) = uri
+            .path()
+            .strip_prefix("/api/v3/artifacts/")
+            .and_then(|p| p.strip_suffix("/preview"))
+            .and_then(|s| s.parse::<i64>().ok())
+    {
+        return match tokio::task::spawn_blocking(move || preview(id))
+            .await
+            .unwrap()
+        {
+            Ok(Some(bytes)) => (
+                [
+                    (header::CONTENT_TYPE, "image/svg+xml"),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    ),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => {
+                eprintln!("preview: {e:#}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+    }
     let result = tokio::task::spawn_blocking(move || api(&admin, &method, &uri, &body))
         .await
         .unwrap();
@@ -155,6 +190,22 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         .query()
         .and_then(|s| s.split('&').find_map(|p| p.strip_prefix("channel=")));
     let v = match (method.as_str(), parts.as_slice()) {
+        ("POST", ["probes", op @ ("estimate" | "run")]) => {
+            let request: Request = serde_json::from_slice(body)?;
+            if *op == "estimate" {
+                ProbeRunner::new(&admin.cfg, &request)?.estimate()
+            } else {
+                json!({"runId":scheduler::submit(&mut db,&admin.cfg,&request,"web")?})
+            }
+        }
+        ("GET", ["probes"]) => json!(storage::values(
+            &db,
+            "SELECT payload FROM probe_runs WHERE source='active' ORDER BY json_extract(payload,'$.status') IN ('QUEUED','RUNNING','CANCELLING') DESC,id DESC LIMIT 100",
+            []
+        )?),
+        ("GET", ["probes", id]) => return scheduler::detail(&db, id.parse()?),
+        ("POST", ["probes", id, "cancel"]) => return scheduler::cancel(&mut db, id.parse()?),
+        ("GET", ["gallery"]) => gallery(&db, uri)?,
         ("GET", ["health"]) => {
             json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"channels":channels(&db,&admin.cfg)?})
         }
@@ -193,4 +244,36 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         _ => return Ok(None),
     };
     Ok(Some(v))
+}
+
+fn gallery(db: &Connection, uri: &Uri) -> Result<Value> {
+    let url = reqwest::Url::parse(&format!("http://localhost{uri}"))?;
+    let filter = |name: &str| {
+        url.query_pairs()
+            .find_map(|(k, v)| (k == name && !v.is_empty()).then(|| v.into_owned()))
+    };
+    let rows=storage::values(db,"SELECT json_object('runId',r.id,'channel',r.channel_slug,'ts',r.ts,
+    'model',json_extract(r.payload,'$.model'),'seed',json_extract(r.payload,'$.seedText'),
+    'artifactId',a.id,'score',json_extract(g.value,'$.score'),'breakdown',json_extract(g.value,'$.details.breakdown'),
+    'variant',json_extract(g.value,'$.details.variant'))
+    FROM probe_runs r JOIN json_each(r.payload,'$.results') g JOIN artifacts a ON a.id=json_extract(g.value,'$.artifactId')
+    WHERE r.source='active' AND json_extract(g.value,'$.probe')='pelican'
+      AND (?1 IS NULL OR r.channel_slug=?1) AND (?2 IS NULL OR json_extract(r.payload,'$.model')=?2)
+      AND (?3 IS NULL OR json_extract(r.payload,'$.seedText')=?3) AND (?4 IS NULL OR substr(r.ts,1,10)=?4)
+    ORDER BY r.id DESC LIMIT 100",params![filter("channel"),filter("model"),filter("seed"),filter("date")])?;
+    Ok(json!(rows))
+}
+fn preview(id: i64) -> Result<Option<Vec<u8>>> {
+    use rusqlite::OptionalExtension;
+    let db = storage::open()?;
+    let row=db.query_row("SELECT path,hash FROM artifacts WHERE id=? AND path GLOB 'data/artifacts/pelican/*/*.safe.svg'",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    let Some((path, hash)) = row else {
+        return Ok(None);
+    };
+    let data = std::fs::read(path)?;
+    ensure!(
+        data.len() <= 256 * 1024 && blake3::hash(&data).to_hex().as_str() == hash,
+        "preview integrity check failed"
+    );
+    Ok(Some(data))
 }

@@ -17,18 +17,27 @@ const DIMENSIONS: [(&str, u32); 6] = [
 
 fn group(rule: AlertType) -> (usize, &'static str) {
     match rule {
+        ProbeFpd => (0, "identity"),
+        ProbeLadder => (1, "depth"),
+        ProbePelican | ProbeNiah | ProbeFidelity => (2, "probe"),
+        ProbeBilling => (3, "billing"),
+        ProbeCache => (4, "cache"),
         ModelMismatch | FpdDegradation => (0, "identity"),
         ReasoningDropped | ReasoningShrinking | ThinkingShrinking => (1, "depth"),
         SignatureMissing | SignatureFormat => (2, "signature"),
         HeaderShift | IdPrefixShift | ErrorSchemaShift => (2, "origin"),
         BillingDrop => (3, "billing"),
         CacheCollapse => (4, "cache"),
-        Availability => (5, "availability"),
+        Availability | ProbeAvailability => (5, "availability"),
         TtftDrift | TpsAnomalyFast | TpsAnomalySlow | SseCadenceShift => (5, "speed"),
     }
 }
 
-pub fn score(r: &Audit, active: impl IntoIterator<Item = (AlertType, Severity, i64)>) -> Value {
+pub fn score(
+    r: &Audit,
+    active: impl IntoIterator<Item = (AlertType, Severity, i64)>,
+    probes: impl IntoIterator<Item = (AlertType, f64, i64)>,
+) -> Value {
     let mut covered = [
         r.returned_model.is_some() && r.requested_model.is_some(),
         r.reasoning_tokens.is_some() || r.thinking_blocks > 0 || r.requested_thinking == Some(true),
@@ -58,6 +67,12 @@ pub fn score(r: &Audit, active: impl IntoIterator<Item = (AlertType, Severity, i
         let p = penalties.entry((dim, corr)).or_insert(0f64);
         *p = p.max(severity * confidence * freshness);
     }
+    for (kind, points, age) in probes {
+        let (dim, corr) = group(kind);
+        covered[dim] = true;
+        let p = penalties.entry((dim, corr)).or_insert(0.);
+        *p = p.max((1. - points / 100.) * 2f64.powf(-age.max(0) as f64 / 3600.));
+    }
     let mut dims = json!({});
     let mut coverage = 0;
     let mut total = 0.;
@@ -85,7 +100,7 @@ pub fn score(r: &Audit, active: impl IntoIterator<Item = (AlertType, Severity, i
 #[test]
 fn coverage_cap_and_correlation() {
     use crate::types::Alert;
-    let score = |r: &Audit, age| score(r, r.alerts.iter().map(|a| (a.kind, a.severity, age)));
+    let score = |r: &Audit, age| score(r, r.alerts.iter().map(|a| (a.kind, a.severity, age)), []);
     let mut r = Audit::default();
     assert_eq!(score(&r, 0)["status"], "INSUFFICIENT_DATA");
     r.requested_model = Some("gpt".into());

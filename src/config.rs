@@ -110,6 +110,7 @@ pub fn parse_config(raw: &str) -> Result<ServerConfig> {
             c.slug
         );
     }
+    crate::scheduler::validate(&config)?;
     Ok(config)
 }
 

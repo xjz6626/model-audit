@@ -45,6 +45,27 @@ enum Command {
         #[arg(default_value_t = 15)]
         limit: usize,
     },
+    /// Run a deterministic active probe directly against configured upstreams.
+    Probe {
+        #[arg(value_enum)]
+        probe: crate::probes::Kind,
+        #[arg(long, conflicts_with = "channels")]
+        channel: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        channels: Vec<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, value_enum, default_value = "quick")]
+        tier: crate::probes::Tier,
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long)]
+        context: Option<usize>,
+        #[arg(long, default_value_t=true, num_args=0..=1,default_missing_value="true",require_equals=true,action=clap::ArgAction::Set)]
+        tokenizer: bool,
+        #[arg(long)]
+        canonical: bool,
+    },
     /// Run lmfpd directly against upstream (all selects cc and codex)
     Verify {
         #[arg(value_enum, default_value = "cc", ignore_case = true)]
@@ -208,6 +229,40 @@ pub async fn run() -> Result<()> {
             println!("Imported {}", storage::migrate(&mut db, &from_v2)?)
         }
         Command::Export { .. } => storage::export(&db, std::io::stdout().lock())?,
+        Command::Probe {
+            probe,
+            channel,
+            mut channels,
+            model,
+            tier,
+            seed,
+            context,
+            tokenizer,
+            canonical,
+        } => {
+            if channels.is_empty() {
+                channels.push(channel.unwrap_or_else(|| "front".into()))
+            }
+            let jobs = channels
+                .into_iter()
+                .map(|channel| crate::probes::Request {
+                    probe,
+                    channel,
+                    model: model.clone(),
+                    tier,
+                    seed,
+                    context,
+                    tokenizer,
+                    canonical,
+                })
+                .collect::<Vec<_>>();
+            for req in &jobs {
+                req.target(&cfg)?;
+            }
+            for req in &jobs {
+                println!("{}", crate::scheduler::run(&cfg, req).await?)
+            }
+        }
         Command::Verify {
             target,
             channel,

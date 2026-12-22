@@ -26,6 +26,16 @@
     "autoVerifyCooldownMinutes": 30
   },
   "channels": [],
+  "probes": {
+    "dailyTokens": 2000000,
+    "dailyCost": 50.0,
+    "inputPerMillion": 5.0,
+    "outputPerMillion": 25.0,
+    "timeoutSeconds": 120,
+    "autoPaid": false,
+    "autoDeep": false,
+    "schedules": []
+  },
   "downstream": {
     "enabled": false,
     "listenHost": "127.0.0.1",
