@@ -2,7 +2,7 @@
 const $ = selector => document.querySelector(selector)
 const tabs = ['Overview','Channels','Trends','Alerts','Baselines','Probes','Gallery','Control']
 const view = $('#view'), select = $('select')
-let token = '', generation = 0
+let token = '', generation = 0, controlResult, controlling = false
 const esc = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const time = ts => new Date(ts).toLocaleString()
 const action = (label, i) => '<button data-index="'+i+'">'+label+'</button>'
@@ -90,8 +90,32 @@ async function refresh() {
     html=table('Rolling windows',['Bucket','Samples','Median TPS','Median TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'Waiting for completed, clean responses.',i=>action('Freeze',i))
     html+=table('Golden versions',['Bucket','Version','Frozen'],golden.map(g=>[bucket(g.bucket),g.version,time(g.ts)]),'Freeze a rolling window to create the first version.',i=>golden[i].active?'Active':action('Activate',live.length+i))
     perform=i=>i<live.length?api('baselines/freeze',{bucket:live[i].bucket}):api('baselines/'+golden[i-live.length].id+'/activate',{})
-  } else {
-    html='<section><h2>Phase '+(tab==='Control'?4:3)+'</h2><p>'+tab+' is scheduled for a later milestone.</p></section>'
+  } else if (tab==='Control') {
+    const [status,log]=await Promise.all([api('breakers'),api('control-log')])
+    const {channels,newApiEnabled,breakerEnabled,dryRun}=status
+    const settings=s=>s ? s.priority+' / '+s.status : '—'
+    const mode=!breakerEnabled?'Automatic control off':dryRun?'Dry run · Changes are logged only':'Live control'
+    html=newApiEnabled ? '<article class="mode">'+mode+'</article>' : $('#standalone-template').innerHTML
+    if(controlResult)html+='<section role="status"><h2>Last control result</h2><pre>'+esc(JSON.stringify(controlResult,null,2))+'</pre></section>'
+    html+=table('Circuit breakers',['Channel','State','Dry run','New API ID','Priority / status · Original → Applied','Failures','Next check','Last reason'],
+      channels.map(c=>[c.slug,c.state+(c.paused?' · Paused':''),c.dryRun?'Yes':'No',c.newApiChannelId,
+        settings(c.original)+' → '+settings(c.applied),c.failures,c.nextHalfOpenAt==null?'—':time(c.nextHalfOpenAt*1000),c.lastReason||'—']),
+      'No named channels configured.',i=>!newApiEnabled||!channels[i].newApiChannelId?'—':
+        action('Simulate',i)+(channels[i].original?' '+action('Restore',i+channels.length):''))
+    html+=table('Control log',['Time','Channel','Action','State','Reason','Uncovered group / model'],
+      log.map(a=>[time(a.ts),a.channelSlug,a.action,a.state,a.reason,a.details.uncovered?.map(p=>p.join(' / ')).join(', ')]),'No control actions recorded.')
+    perform=async i=>{
+      const restore=i>=channels.length,c=channels[i%channels.length]
+      const path='breakers/'+c.slug+'/'
+      controlling=true
+      try {
+        if(restore){
+          const apply=!dryRun
+          if(apply&&!confirm('Restore '+c.slug+' to priority / status '+settings(c.original)+'?'+(c.paused?' This overwrites the current remote settings.':'')))return
+          controlResult=await api(path+'restore',{apply})
+        }else controlResult=await api(path+'simulate',{})
+      }finally{controlling=false}
+    }
   }
   if(id!==generation)return
   view.innerHTML=html
@@ -113,7 +137,7 @@ const load=()=>refresh().catch(fail)
 $('form').onsubmit=e=>{e.preventDefault();token=$('input').value;$('input').value='';load()}
 $('#refresh').onclick=select.onchange=window.onhashchange=load
 setInterval(()=>{
-  if(document.hidden || !$('form').hidden)return
+  if(document.hidden || controlling || !$('form').hidden)return
   if(location.hash==='#Probes')queue(generation).catch(fail)
   else if(location.hash!=='#Gallery')load()
 },15000)

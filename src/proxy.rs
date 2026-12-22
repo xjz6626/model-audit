@@ -506,7 +506,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
         }
     }
     notify::start(cfg.notifications.clone());
-    crate::scheduler::start(cfg.clone());
+    crate::scheduler::start(cfg.clone())?;
     let (stop, signal) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     for (listener, app) in listeners {

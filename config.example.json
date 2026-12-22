@@ -48,7 +48,7 @@
   },
   "maxDiskBytes": 536870912,
   "legacyJsonl": false,
-  "notifications": {
+  "notify": {
     "telegram": {
       "enabled": false,
       "botTokenEnv": "TELEGRAM_BOT_TOKEN",
@@ -61,5 +61,30 @@
       "enabled": false,
       "url": ""
     }
+  },
+  "newApi": {
+    "enabled": false,
+    "baseUrl": "http://127.0.0.1:3000",
+    "tokenEnv": "NEW_API_ADMIN_TOKEN",
+    "userId": 1,
+    "timeoutMs": 10000
+  },
+  "breaker": {
+    "enabled": false,
+    "dryRun": true,
+    "action": "demote",
+    "demotePriority": -100,
+    "minAlternatives": 1,
+    "cooldownMinutes": 30,
+    "backoffScheduleMinutes": [
+      30,
+      60,
+      120,
+      360
+    ],
+    "halfOpenRequiredSuccesses": 3,
+    "halfOpenProbeSpacingMinutes": 5,
+    "healthTripThreshold": 40,
+    "sustainedIncidentMinutes": 15
   }
 }

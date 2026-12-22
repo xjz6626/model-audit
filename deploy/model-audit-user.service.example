@@ -1,0 +1,16 @@
+[Unit]
+Description=Model Audit desktop background proxy
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/state/model-audit
+EnvironmentFile=-%h/.config/model-audit/env
+ExecStart=%h/.local/bin/model-audit serve
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

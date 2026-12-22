@@ -17,8 +17,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS incident_active ON incidents(ifnull(channel_sl
 CREATE TABLE IF NOT EXISTS notification_outbox(id INTEGER PRIMARY KEY, destination TEXT, dedup_key TEXT, created_at INTEGER, next_attempt INTEGER, attempts INTEGER DEFAULT 0, sent_at INTEGER,payload TEXT);
 CREATE INDEX IF NOT EXISTS delivery_due ON notification_outbox(sent_at,next_attempt);
 CREATE INDEX IF NOT EXISTS delivery_dedup ON notification_outbox(dedup_key,created_at);
-CREATE TABLE IF NOT EXISTS breaker_state(channel_slug TEXT PRIMARY KEY,state TEXT,updated_at TEXT);
-CREATE TABLE IF NOT EXISTS control_log(id INTEGER PRIMARY KEY,ts TEXT,channel_slug TEXT,action TEXT,payload TEXT);
+CREATE TABLE IF NOT EXISTS channel_breakers(
+    channel_slug TEXT PRIMARY KEY, new_api_channel_id INTEGER NOT NULL, base_url TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('Closed','Open','HalfOpen')),
+    original_priority INTEGER, original_status INTEGER, applied_priority INTEGER, applied_status INTEGER,
+    failure_count INTEGER NOT NULL, successes INTEGER NOT NULL, next_half_open_at INTEGER,
+    last_reason TEXT NOT NULL, paused INTEGER NOT NULL, request TEXT, run_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS control_actions(
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, channel_slug TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS breaker_signals(
+    channel_slug TEXT NOT NULL, new_api_channel_id INTEGER NOT NULL, model TEXT NOT NULL,
+    mismatch TEXT, confirmations INTEGER DEFAULT 0, low_since INTEGER, low_count INTEGER DEFAULT 0,
+    failed_probe TEXT, updated_at INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(channel_slug,new_api_channel_id,model)
+);
 CREATE TABLE IF NOT EXISTS scheduled_jobs(id INTEGER PRIMARY KEY,kind TEXT,next_run INTEGER,payload TEXT);
 CREATE INDEX IF NOT EXISTS snapshot_audit ON health_snapshots(audit_id);
 CREATE INDEX IF NOT EXISTS samples_run ON probe_samples(run_id);

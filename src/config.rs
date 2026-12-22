@@ -2,7 +2,7 @@ use crate::types::ServerConfig;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -12,6 +12,39 @@ use std::{
     sync::LazyLock,
 };
 use tempfile::NamedTempFile;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewApi {
+    pub enabled: bool,
+    pub base_url: String,
+    pub token_env: String,
+    pub user_id: i64,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Demote,
+    Disable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Breaker {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub action: Action,
+    pub demote_priority: i64,
+    pub min_alternatives: usize,
+    pub cooldown_minutes: u32,
+    pub backoff_schedule_minutes: Vec<u32>,
+    pub half_open_required_successes: u32,
+    pub half_open_probe_spacing_minutes: u32,
+    pub health_trip_threshold: u8,
+    pub sustained_incident_minutes: u32,
+}
 
 pub const CONFIG: &str = "data/config.json";
 pub const AUDIT: &str = "data/audit.jsonl";
@@ -55,6 +88,18 @@ pub fn parse_config(raw: &str) -> Result<ServerConfig> {
     let mut config: Value = serde_json::from_str(EXAMPLE)?;
     let mut input: Value = serde_json::from_str(raw)?;
     ensure!(input.is_object(), "configuration must be an object");
+    if let Some(old) = input.as_object_mut().unwrap().remove("notifications") {
+        ensure!(
+            input.get("notify").is_none(),
+            "use only one of notify and notifications"
+        );
+        input["notify"] = old;
+    }
+    if let Some(minutes) = input.pointer("/breaker/cooldownMinutes")
+        && input.pointer("/breaker/backoffScheduleMinutes").is_none()
+    {
+        config["breaker"]["backoffScheduleMinutes"][0] = minutes.clone();
+    }
     for name in ["admin", "downstream"] {
         if let Some(obj) = input.get_mut(name).and_then(Value::as_object_mut) {
             for (src, dst) in [
@@ -108,6 +153,37 @@ pub fn parse_config(raw: &str) -> Result<ServerConfig> {
                 && url.password().is_none(),
             "expected an HTTP(S) base URL for {}",
             c.slug
+        );
+    }
+    let api = &config.new_api;
+    if api.enabled {
+        let url = reqwest::Url::parse(&api.base_url)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.password().is_none()
+                && url.username().is_empty()
+                && url.fragment().is_none()
+                && url.query().is_none()
+                && api.user_id > 0
+                && api.timeout_ms > 0
+                && !api.token_env.is_empty(),
+            "invalid newApi settings"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for id in config.channels.iter().filter_map(|c| c.new_api_channel_id) {
+            ensure!(
+                id > 0 && ids.insert(id),
+                "invalid or duplicate newApiChannelId {id}"
+            );
+        }
+        let b = &config.breaker;
+        ensure!(
+            b.half_open_required_successes > 0
+                && b.min_alternatives > 0
+                && b.health_trip_threshold <= 100
+                && !b.backoff_schedule_minutes.is_empty(),
+            "invalid breaker settings"
         );
     }
     crate::scheduler::validate(&config)?;
@@ -437,4 +513,26 @@ fn v2_private_upstream_fields_are_not_published() {
         parse_config(r#"{"upstream":"https://user:private@example.org/base/?api_key=private"}"#)
             .unwrap();
     assert_eq!(public_upstream(&cfg), "https://example.org/base");
+}
+
+#[test]
+fn control_settings_and_validation() {
+    let cfg =
+        parse_config(r#"{"newApi":{"enabled":true},"breaker":{"cooldownMinutes":12}}"#).unwrap();
+    assert_eq!(cfg.new_api.user_id, 1);
+    assert_eq!(cfg.new_api.timeout_ms, 10000);
+    assert_eq!(cfg.breaker.backoff_schedule_minutes, [12, 60, 120, 360]);
+    for invalid in [
+        json!({"backoffScheduleMinutes":[]}),
+        json!({"action":"delete"}),
+        json!({"halfOpenRequiredSuccesses":0}),
+        json!({"minAlternatives":0}),
+        json!({"healthTripThreshold":101}),
+    ] {
+        assert!(
+            parse_config(&json!({"newApi":{"enabled":true},"breaker":invalid}).to_string())
+                .is_err()
+        );
+    }
+    assert!(parse_config(r#"{"newApi":{"enabled":false,"baseUrl":""}}"#).is_ok());
 }

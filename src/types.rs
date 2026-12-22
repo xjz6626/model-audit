@@ -237,6 +237,9 @@ pub struct ServerConfig {
     pub channels: Vec<ChannelConfig>,
     pub downstream: Listener,
     pub admin: Listener,
+    pub new_api: crate::config::NewApi,
+    pub breaker: crate::config::Breaker,
+    #[serde(rename = "notify")]
     pub notifications: Notifications,
     pub max_disk_bytes: u64,
     pub legacy_jsonl: bool,
@@ -328,7 +331,7 @@ pub struct ChannelConfig {
     pub upstream: String,
     pub provider: Option<String>,
     pub api_key_env: Option<String>,
-    pub new_api_channel_id: Option<u64>,
+    pub new_api_channel_id: Option<i64>,
     #[serde(default)]
     pub free: bool,
     #[serde(default)]

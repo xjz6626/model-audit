@@ -53,11 +53,11 @@ pub fn validate(cfg: &ServerConfig) -> Result<()> {
     }
     Ok(())
 }
-fn eligible(cfg: &ServerConfig, q: &Request) -> Result<bool> {
+pub(crate) fn eligible(cfg: &ServerConfig, q: &Request) -> Result<bool> {
     Ok((cfg.probes.auto_deep || q.tier != Tier::Deep)
         && (cfg.probes.auto_paid || q.target(cfg)?.channel.is_some_and(|c| c.free)))
 }
-fn enqueue(db: &Connection, cfg: &ServerConfig, q: &Request, kind: &str) -> Result<i64> {
+pub(crate) fn enqueue(db: &Connection, cfg: &ServerConfig, q: &Request, kind: &str) -> Result<i64> {
     let target = q.target(cfg)?;
     let ts = config::now();
     let mut data = json!(q);
@@ -144,7 +144,7 @@ fn cancelled(id: i64) -> Result<bool> {
         |row| row.get(0),
     )?)
 }
-async fn process(cfg: &ServerConfig, q: &Request, id: i64) -> Result<()> {
+async fn process(cfg: &ServerConfig, q: &Request, id: i64, recovery: bool) -> Result<()> {
     let mut runner = ProbeRunner::new(cfg, q)?;
     let Some(day) = reserve(cfg, id, &runner)? else {
         return Ok(());
@@ -207,6 +207,9 @@ async fn process(cfg: &ServerConfig, q: &Request, id: i64) -> Result<()> {
             }
         }
     };
+    if !recovery {
+        crate::control::breaker::probe_finished(&tx, cfg, q, status)?;
+    }
     update(&tx, id, status, info)?;
     tx.commit()?;
     Ok(())
@@ -248,11 +251,22 @@ async fn tick(cfg: &ServerConfig, cli: Option<i64>) -> Result<bool> {
     let outcome = async {
         ensure!(status == "QUEUED", "interrupted run, reservation retained");
         let q: Request = serde_json::from_str(&payload)?;
-        ensure!(
-            kind != "auto" || eligible(cfg, &q)?,
-            "automatic execution disabled"
-        );
-        process(cfg, &q, id).await
+        let recovery = kind == "recovery";
+        if recovery || kind == "auto" {
+            ensure!(eligible(cfg, &q)?, "automatic execution disabled");
+        }
+        if recovery {
+            let mapped =
+                crate::control::breaker::mapping(cfg, &q.channel).context("control disabled")?;
+            let active: bool = storage::open()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_breakers WHERE channel_slug=? AND run_id=?
+                    AND paused=0 AND new_api_channel_id=? AND base_url=?)",
+                params![q.channel, id, mapped, cfg.new_api.base_url],
+                |r| r.get(0),
+            )?;
+            ensure!(active, "inactive recovery job");
+        }
+        process(cfg, &q, id, recovery).await
     }
     .await;
     if let Err(e) = outcome {
@@ -275,7 +289,8 @@ pub async fn run(cfg: &ServerConfig, req: &Request) -> Result<Value> {
     }
     detail(&storage::open()?, id)?.context("missing run")
 }
-pub fn start(cfg: Arc<ServerConfig>) {
+pub fn start(cfg: Arc<ServerConfig>) -> Result<()> {
+    crate::control::start(cfg.clone())?;
     tokio::spawn(async move {
         loop {
             if let Err(e) = tick(&cfg, None).await {
@@ -284,4 +299,5 @@ pub fn start(cfg: Arc<ServerConfig>) {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+    Ok(())
 }

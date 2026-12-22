@@ -1,5 +1,7 @@
 use crate::{
-    config, notify, proxy, storage,
+    config,
+    control::breaker,
+    notify, proxy, storage,
     types::{Provider, VerifyRecord, fixed},
     verify_fpd, web,
 };
@@ -19,6 +21,11 @@ enum Command {
     /// Start the HTTP proxy
     Serve,
     Doctor,
+    /// Inspect or restore New API channels.
+    Breaker {
+        #[command(subcommand)]
+        command: Breaker,
+    },
     Channels {
         #[command(subcommand)]
         command: Channels,
@@ -104,6 +111,26 @@ fn show(v: Option<impl Display>) -> String {
     v.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+#[derive(Subcommand)]
+enum Breaker {
+    Status {
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    Simulate {
+        #[arg(long)]
+        channel: String,
+        #[arg(long, default_value = "Manual simulation")]
+        reason: String,
+    },
+    /// Preview the original settings. Use --apply to restore them when dryRun is false.
+    Restore {
+        #[arg(long)]
+        channel: String,
+        #[arg(long)]
+        apply: bool,
+    },
+}
 #[derive(Subcommand)]
 enum Channels {
     List,
@@ -196,6 +223,18 @@ pub async fn run() -> Result<()> {
                 "audits":storage::values(&db,"SELECT payload FROM audits ORDER BY id DESC LIMIT ?",[limit.min(1000)])?,
                 "verify":reports
             });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Breaker { command } => {
+            let report = match command {
+                Breaker::Status { channel } => breaker::status(&db, &cfg, channel.as_deref())?,
+                Breaker::Simulate { channel, reason } => {
+                    breaker::simulate(&mut db, &cfg, &channel, &reason).await?
+                }
+                Breaker::Restore { channel, apply } => {
+                    breaker::restore(&mut db, &cfg, &channel, apply).await?
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Doctor => {

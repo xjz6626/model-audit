@@ -223,9 +223,43 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         params![id, serde_json::to_string(&features)?],
     )?;
     incidents(db, cfg, r, &model, None)?;
-    snapshot(db, r, &model, Some(id))
+    let score = snapshot(db, r, &model, Some(id))?;
+    if !model.is_empty()
+        && let Some(slug) = &r.channel_slug
+        && let Some(remote) = crate::control::breaker::mapping(cfg, slug)
+    {
+        let mismatch = if r
+            .alerts
+            .iter()
+            .any(|a| a.kind == AlertType::ModelMismatch && a.severity == Severity::Critical)
+        {
+            use identity::IdentityVerdict::*;
+            match identity::resolve(&model, r.returned_model.as_ref().unwrap(), aliases.unwrap()) {
+                FamilyMismatch => Some("FamilyMismatch"),
+                TierMismatch => Some("TierMismatch"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        crate::control::breaker::observe(
+            db,
+            slug,
+            remote,
+            &model,
+            mismatch,
+            score < cfg.breaker.health_trip_threshold,
+            true,
+        )?;
+    }
+    Ok(())
 }
-fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<()> {
+pub fn control_log(db: &Connection) -> Result<Value> {
+    Ok(Value::Array(values(db,"SELECT json_set(payload,'$.id',id,'$.ts',ts,'$.channelSlug',channel_slug,'$.action',action)
+        FROM control_actions ORDER BY id DESC LIMIT 200",[])?))
+}
+
+fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<u8> {
     let mut active = vec![];
     let mut stmt = db.prepare_cached(
         "SELECT rule_id,severity,unixepoch()-unixepoch(updated_at) FROM incidents
@@ -259,7 +293,7 @@ fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<
         "INSERT INTO health_snapshots(audit_id,ts,channel_slug,model,payload) VALUES(?,?,?,?,?)",
         params![id, r.ts, r.channel_slug, model, score.to_string()],
     )?;
-    Ok(())
+    Ok(score["score"].as_u64().unwrap() as u8)
 }
 
 // Missing evidence cannot resolve an incident from a previous request.
@@ -390,9 +424,9 @@ pub fn probe_result(
     if let Some(data)=values(db,"SELECT payload FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND unixepoch(ts)>unixepoch()-21600 ORDER BY id DESC LIMIT 1",params![r.channel_slug,model])?.pop(){
         let mut latest:Audit=serde_json::from_value(data)?;
         latest.ts=r.ts;
-        return snapshot(db,&latest,&model,None)
+        return snapshot(db,&latest,&model,None).map(|_|())
     }
-    snapshot(db, &r, &model, None)
+    snapshot(db, &r, &model, None).map(|_| ())
 }
 
 pub fn verification(cfg: &ServerConfig, v: &VerifyRecord) -> Result<()> {
@@ -523,11 +557,12 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
     let cutoff = Utc::now().timestamp() - i64::from(days.max(1)) * 86400;
     let tx = db.transaction()?;
     let mut n = 0;
-    n+=tx.execute("DELETE FROM probe_runs WHERE unixepoch(ts)<? AND id NOT IN (SELECT id FROM scheduled_jobs)",[cutoff])?;
+    n+=tx.execute("DELETE FROM probe_runs WHERE unixepoch(ts)<? AND id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",[cutoff])?;
     n += tx.execute(
         "DELETE FROM health_snapshots WHERE audit_id IS NULL AND unixepoch(ts)<?",
         [cutoff],
     )?;
+    tx.execute("DELETE FROM breaker_signals WHERE updated_at<?", [cutoff])?;
     tx.execute(
         "DELETE FROM probe_budget WHERE day < date('now','-2 days')",
         [],
@@ -536,7 +571,7 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
         "audits",
         "evidence",
         "live_baselines",
-        "control_log",
+        "control_actions",
         "artifacts",
     ] {
         n += tx.execute(
@@ -560,7 +595,7 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
             ("evidence", "1", "ts"),
             (
                 "probe_runs",
-                "id NOT IN (SELECT id FROM scheduled_jobs)",
+                "id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",
                 "ts",
             ),
             ("notification_outbox", "sent_at IS NOT NULL", "created_at"),

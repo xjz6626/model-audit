@@ -29,16 +29,37 @@ file "target/$TARGET/release/model-audit"
 
 将 `target/release/model-audit` 或 `target/$TARGET/release/model-audit`、`deploy/model-audit.service.example` 复制到 VPS 的临时部署目录。
 
-## 监听器与路由
+## 桌面后台审计（Arch Linux）
 
-个人电脑只需要可执行文件和一个上游。把 `data/config.json` 的 `upstream` 设为供应商的 API 根地址，Claude Code、Codex 或 OpenCode 连接 `http://127.0.0.1:3426`。客户端继续发送鉴权头。如果客户端会附加 `/v1`，上游地址不要重复这一段。New API 完全可选。
+将 [config.example.json](config.example.json) 复制到工作目录的 `data/config.json`。修改 `upstream` 指向实际模型服务，例如 `https://api.openai.com`。保持 `newApi.enabled=false` 和 `breaker.enabled=false`。此时无需管理令牌，控制模块不会访问 New API。仅做被动审计时，另将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
+
+以下为首次安装，升级时保留配置和数据库。
+
+```sh
+install -Dm755 target/release/model-audit ~/.local/bin/model-audit
+install -Dm600 config.example.json ~/.local/state/model-audit/data/config.json
+install -Dm600 .env.example ~/.config/model-audit/env
+install -Dm644 deploy/model-audit-user.service.example ~/.config/systemd/user/model-audit.service
+nano ~/.local/state/model-audit/data/config.json
+systemctl --user daemon-reload
+systemctl --user enable --now model-audit
+journalctl --user -u model-audit -n 30
+cd ~/.local/state/model-audit
+~/.local/bin/model-audit report
+```
+
+用户登录后服务自动启动。将 CLI 或 IDE 的 API 地址设为 `http://127.0.0.1:3426`，需要 OpenAI 版本前缀的客户端使用 `http://127.0.0.1:3426/v1`。访问 [本机仪表盘](http://127.0.0.1:3428/) 查看记录。配置和环境变更后运行 `systemctl --user restart model-audit`。命令行需在同一工作目录运行。服务从 EnvironmentFile 加载变量，手动调用 CLI 时在 shell 中导出相应变量。
+
+## VPS 多渠道代理与监听器
+
+客户端继续发送鉴权头。如果客户端会附加 `/v1`，上游地址不要重复这一段。VPS 建议保留回环监听，使用 SSH 隧道访问管理端口。
 
 - 主监听器默认使用 `127.0.0.1:3426`。普通路径转发到 `upstream`。当 `downstream.enabled=false` 时，同一监听器也接受 `/u/{slug}/...`。
 - 设置 `downstream.enabled=true` 后，只有独立的 `127.0.0.1:3427` 监听器接受命名路由。可将 New API 的某个渠道地址设为 `http://127.0.0.1:3427/u/local-codex`。前置部署则把主监听器的 `upstream` 指向 New API。代理只转发到静态配置的 HTTP(S) 地址，移除渠道前缀，保留查询参数，不跟随上游重定向。
 - 新配置默认在 `http://127.0.0.1:3428` 提供管理页面。设置 `admin.bearerTokenEnv` 后，启动时从环境变量读取令牌，管理 API 校验 `Authorization: Bearer …`，网页在连接时提示输入。存在 Origin 时校验它与 Host 一致。配置也支持 `admin.bearerToken`。设置 `admin.enabled=false` 可关闭此监听器。
 - v2 单上游配置保留原端口和 JSONL 输出，默认不开管理端口。添加 `admin` 或 `channels` 后，按 v3 的默认值加载新增字段。设置 `legacyJsonl=true` 可继续镜像前置代理的审计与告警。
 
-以下配置可合并进 [config.example.json](config.example.json)。`apiKeyEnv` 仅用于主动核验，`newApiChannelId` 仅作为可选元数据保存。别名按请求模型声明，也可传入整个渠道共享的返回模型数组。
+以下配置可合并进 [config.example.json](config.example.json)。`apiKeyEnv` 仅用于主动核验，`newApiChannelId` 绑定 New API 的渠道编号。别名按请求模型声明，也可传入整个渠道共享的返回模型数组。
 
 ```json
 {
@@ -49,6 +70,8 @@ file "target/$TARGET/release/model-audit"
       "upstream": "http://127.0.0.1:8000",
       "provider": "openai",
       "apiKeyEnv": "LOCAL_CODEX_KEY",
+      "model": "gpt-5",
+      "newApiChannelId": 7,
       "free": true,
       "allowedAliases": {"local-model": ["local-model-2026"]}
     }
@@ -58,13 +81,42 @@ file "target/$TARGET/release/model-audit"
 }
 ```
 
-## Telegram 与 Webhook
+## 可选 New API 熔断器
 
-在服务进程的环境中设置 `TELEGRAM_BOT_TOKEN`。将下面的 `chatId` 替换为目标会话。运行 `./model-audit notify test` 直接调用 Telegram 的 `sendMessage`。默认直连，使用 Clash 时将 `proxy` 设为本地 HTTP 代理地址，例如 `http://127.0.0.1:7890`。Webhook 单独启用，发送 JSON POST。
+将命名路由指向各自的真实供应商，避免转发回同一个 New API 入口。只对设置了唯一 `newApiChannelId` 的命名渠道自动操作。前置代理的 `front` 流量不归因到具体渠道。先导出 `NEW_API_ADMIN_TOKEN`，将 `userId` 改为管理员 ID，在配置中合并以下字段并重启。
 
 ```json
 {
-  "notifications": {
+  "newApi": {"enabled": true, "baseUrl": "http://127.0.0.1:3000", "tokenEnv": "NEW_API_ADMIN_TOKEN", "userId": 1, "timeoutMs": 10000},
+  "breaker": {"enabled": true, "dryRun": true, "action": "demote", "demotePriority": -100, "minAlternatives": 1,
+    "cooldownMinutes": 30, "backoffScheduleMinutes": [30, 60, 120, 360],
+    "halfOpenRequiredSuccesses": 3, "halfOpenProbeSpacingMinutes": 5,
+    "healthTripThreshold": 40, "sustainedIncidentMinutes": 15}
+}
+```
+
+- **Closed** 同一渠道和模型连续两次出现相同的家族或档位错配、至少两次观测后健康分持续低于 40 达 15 分钟，或主动探针完成并判定 `FAIL` 时触发。单次被动请求不会触发。
+- **保护检查** 对目标的每个分组与模型组合，至少保留一个启用且未处于 Open 的其他渠道。缺少覆盖时记录 `BLOCKED_LAST_CHANNEL` 并告警。默认 `dryRun` 完成读取与检查，记录 `DRY_RUN`，不写入远端。确认模拟结果后，设为 `false` 并重启以启用写入。
+- **Open** 保存原优先级和状态。`demote` 只改优先级，`disable` 只改状态为 2。每次写入前后都读取目标并校验，PUT 仅携带 ID 和需要修改的字段。远端设置被人工改动时记录 `MANUAL_OVERRIDE`，校验失败时记录 `WRITE_FAILED`，两者都会暂停自动操作。
+- **HalfOpen** 默认冷却 30 分钟后，直连渠道重跑失败的探针，被动异常使用快速 FPD。连续通过三次后恢复原设置，间隔至少 5 分钟。未通过则重新 Open，依次等待 60、120、360 分钟，之后保持 360 分钟。显式退避表从第一个值开始，否则 `cooldownMinutes` 指定首次等待。恢复探针遵守日预算、`autoPaid` 和 `autoDeep`。仅将真实免费渠道标为 `free`，付费渠道需开启 `probes.autoPaid` 才能自动探测恢复。
+
+```sh
+./model-audit breaker status
+./model-audit breaker status --channel local-codex
+./model-audit breaker simulate --channel local-codex --reason drill
+./model-audit breaker restore --channel local-codex
+./model-audit breaker restore --channel local-codex --apply
+```
+
+Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers`、GET `/api/v3/control-log`、POST `/api/v3/breakers/{slug}/simulate`（可选 `{"reason":"drill"}`）和 POST `/api/v3/breakers/{slug}/restore`。恢复默认预览，`--apply` 或 `{"apply":true}` 在关闭 dry run 后才执行。首次发现人工改动会中止操作。核对远端后对已暂停的渠道显式执行恢复会覆盖当前值，并清除暂停。
+
+## Telegram 与 Webhook
+
+通过 @BotFather 创建机器人，向机器人发送消息或将它加入目标群组，从 Bot API 的 getUpdates 结果获取 chat.id。在服务进程的环境中设置 `TELEGRAM_BOT_TOKEN`。将下面的 `chatId` 替换为目标会话。运行 `./model-audit notify test` 直接调用 Telegram 的 `sendMessage`。默认直连，使用 Clash 时将 `proxy` 设为本地 HTTP 代理地址，例如 `http://127.0.0.1:7890`。自建 Bot API 服务可覆盖 `notify.telegram.apiBase`。Telegram 使用显式 `proxy` 配置。Webhook 单独启用，发送 JSON POST。
+
+```json
+{
+  "notify": {
     "telegram": {
       "enabled": true,
       "botTokenEnv": "TELEGRAM_BOT_TOKEN",
@@ -108,9 +160,19 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 - 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
 - 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
-管理页面包含 Overview、Channels、Trends、Alerts、Baselines、Probes 和 Gallery。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+管理页面包含 Overview、Channels、Trends、Alerts、Baselines、Probes、Gallery 和 Control。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
 
-## 主动探针
+## 七种主动探针与 Pelican SVG Gallery
+
+| 命令参数 | 检查内容 |
+| --- | --- |
+| `fpd` | 返回身份、分词差分和可选的行为指纹 |
+| `ladder` | 不同推理强度下的答案、推理量和时延 |
+| `pelican` | 鹈鹕骑自行车 SVG 的结构与构图 |
+| `niah` | 长上下文中埋入的键值召回 |
+| `cache` | 重复前缀的缓存命中与延迟 |
+| `fidelity` | 工具调用、参数约束和支持的签名回放 |
+| `billing` | 上游报告的输入、输出用量与本地估算的差异 |
 
 ```sh
 ./model-audit probe suite --channel local-codex --tier quick --seed 42
@@ -162,14 +224,15 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 
 前置代理中只有模型不匹配或速度过快会触发后台核验。仅允许 `freeProviders` 中的提供方，默认仅 `cc-aws`，每个提供方冷却 30 分钟。兼容读取 `autoVerifyPaidOnAnomaly`，该字段不能开启付费提供方的自动核验。只做被动审计时，将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
 
-## systemd 部署
+## VPS systemd 部署
 
 以下命令从 VPS 上的临时部署目录执行。首次部署创建服务账户，升级时沿用原账户和数据目录。
 
 ```sh
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin model-audit
 sudo install -d /opt/model-audit
-sudo install -d -o model-audit -g model-audit -m 700 /opt/model-audit/data
+sudo install -d -o model-audit -g model-audit -m 700 /var/lib/model-audit /var/lib/model-audit/data
+sudo install -d -m 700 /etc/model-audit
 sudo install -m 755 model-audit /opt/model-audit/model-audit
 sudo install -m 644 model-audit.service.example /etc/systemd/system/model-audit.service
 sudo systemctl daemon-reload
@@ -178,4 +241,6 @@ sudo systemctl restart model-audit.service
 curl -fsS http://127.0.0.1:3426/_audit/health
 ```
 
-服务工作目录为 `/opt/model-audit`。迁移已有文件时，确保服务账户可读写 `data/`。启用核验时还需确保服务账户能读取 `.env` 和 lmfpd 安装目录并执行 Bun。示例设置 `MemoryHigh=64M` 和 `MemoryMax=128M`，该限制也覆盖服务启动的核验子进程。
+服务工作目录为 `/var/lib/model-audit`，配置和 SQLite WAL 文件位于其 `data/` 子目录。首次启动会创建默认配置。将变量写入权限为 0600 的 `/etc/model-audit/env`，编辑配置后重启。旧版部署升级时先停止服务，将整个旧 `data/`（包括 WAL 文件）迁至新工作目录并保留服务账户读写权限。v2 JSONL 使用上文的 `migrate --from-v2` 导入。
+
+示例设置 `MemoryHigh=64M` 和 `MemoryMax=128M`，包括核验子进程。可选 Bun 与 lmfpd 需单独安装。静态 musl 构建可用上文的 `cross` 命令在构建机完成，使用 `file` 确认产物为静态链接后再部署。

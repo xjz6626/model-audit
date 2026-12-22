@@ -1,4 +1,5 @@
 use crate::{
+    control::breaker,
     probes::{ProbeRunner, Request},
     scheduler, storage,
     types::ServerConfig,
@@ -190,6 +191,35 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         .query()
         .and_then(|s| s.split('&').find_map(|p| p.strip_prefix("channel=")));
     let v = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["breakers"]) => breaker::status(&db, &admin.cfg, slug)?,
+        ("GET", ["control-log"]) => storage::control_log(&db)?,
+        ("POST", ["breakers", slug, op @ ("simulate" | "restore")]) => {
+            if !admin.cfg.channels.iter().any(|c| c.slug == *slug) {
+                return Ok(None);
+            }
+            #[derive(serde::Deserialize, Default)]
+            #[serde(default, deny_unknown_fields)]
+            struct Options {
+                reason: Option<String>,
+                apply: bool,
+            }
+            let opts: Options = if body.is_empty() {
+                Options::default()
+            } else {
+                serde_json::from_slice(body)?
+            };
+            let handle = tokio::runtime::Handle::current();
+            if *op == "simulate" {
+                handle.block_on(breaker::simulate(
+                    &mut db,
+                    &admin.cfg,
+                    slug,
+                    opts.reason.as_deref().unwrap_or("Manual simulation"),
+                ))?
+            } else {
+                handle.block_on(breaker::restore(&mut db, &admin.cfg, slug, opts.apply))?
+            }
+        }
         ("POST", ["probes", op @ ("estimate" | "run")]) => {
             let request: Request = serde_json::from_slice(body)?;
             if *op == "estimate" {

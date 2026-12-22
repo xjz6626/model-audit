@@ -24,6 +24,12 @@
 <p id="error" role="alert"></p>
 <div id="view"></div>
 </main>
+<template id="standalone-template">
+<section class="mode">
+<h2>Standalone mode</h2>
+<p>Auditing and probes work independently. New API is disabled, so the auditor makes no control requests and leaves routing unchanged.</p>
+</section>
+</template>
 <template id="probes-template">
 <section class="controls">
   <label>Probe<select name="probe"><option>pelican</option><option>suite</option><option>fpd</option><option>ladder</option><option>niah</option><option>cache</option><option>fidelity</option><option>billing</option></select></label>
