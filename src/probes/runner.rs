@@ -99,7 +99,26 @@ impl<'a> ProbeRunner<'a> {
         }
         Ok(None)
     }
-    pub async fn execute(&mut self, id: i64, cancel: CancellationToken) -> Result<Vec<Value>> {
+    fn budget_exceeded(&self, day: &str) -> Result<bool> {
+        let db = storage::open()?;
+        let (reserved_tokens, reserved_cost): (i64, f64) = db.query_row(
+            "SELECT tokens, cost FROM probe_budget WHERE day=?",
+            [day],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let projected_tokens =
+            reserved_tokens - self.bound.total() as i64 + self.spent.total() as i64;
+        let projected_cost =
+            (reserved_cost - self.cost(self.bound) + self.cost(self.spent)).max(0.0);
+        Ok(projected_tokens > self.cfg.probes.daily_tokens as i64
+            || projected_cost > self.cfg.probes.daily_cost)
+    }
+    pub async fn execute(
+        &mut self,
+        id: i64,
+        day: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<Value>> {
         let timeout = Duration::from_secs(self.cfg.probes.timeout_seconds);
         let client = reqwest::Client::builder()
             .timeout(timeout)
@@ -115,6 +134,9 @@ impl<'a> ProbeRunner<'a> {
                 if call.replay && !transport::replayable(replies.last().unwrap()) {
                     replies.push(Reply::default());
                     continue;
+                }
+                if attempts > 0 && self.budget_exceeded(day)? {
+                    anyhow::bail!("daily probe budget exceeded");
                 }
                 let before = self.spent;
                 self.spent.add(call.bound());
@@ -141,18 +163,15 @@ impl<'a> ProbeRunner<'a> {
                 }
                 self.spent = before;
                 self.spent.add(used);
+                let over_estimate = used.input > call.bound().input || used.output > call.max;
                 let sample = json!({"probe":kind,"index":i,"http":response.status,"promptHash":blake3::hash(call.prompt.as_bytes()).to_hex().as_str(),
-                    "usage":response.usage,"reservedOrUsed":used,"cached":response.cached,"reasoning":response.reasoning,
+                    "usage":response.usage,"reservedOrUsed":used,"overEstimate":over_estimate,"cached":response.cached,"reasoning":response.reasoning,
                     "latencyMs":response.ms,"ttftMs":response.first_ms,"effort":call.effort,"stage":call.meta["stage"]});
                 storage::open()?.execute(
                     "INSERT INTO probe_samples(run_id,payload) VALUES(?,?)",
                     params![id, sample.to_string()],
                 )?;
                 replies.push(response);
-                ensure!(
-                    used.input <= call.bound().input && used.output <= call.max,
-                    "upstream exceeded token reservation"
-                );
             }
             let golden = if *kind == Kind::Ladder {
                 self.golden(&storage::open()?)?

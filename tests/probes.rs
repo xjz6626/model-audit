@@ -84,6 +84,9 @@ async fn upstream(
     let mut input = 18;
     let mut reasoning = 0;
     let text = if prompt.contains("SVG") {
+        if path.contains("sysprompt") {
+            input = 4200;
+        }
         SVG.into()
     } else if prompt.contains("KEY_A") {
         let keys = prompt
@@ -186,7 +189,7 @@ impl Setup {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let data = root.path().join("data");
         fs::create_dir(&data).unwrap();
-        let channels=["main","flat","inflated","slow","chat","gemini","anthropic"].map(|name|json!({
+        let channels=["main","flat","inflated","slow","sysprompt","chat","gemini","anthropic"].map(|name|json!({
             "slug":name,"upstream":format!("{url}/{name}"),"apiKeyEnv":if name=="anthropic"{"FIXTURE_KEY"}else{"UNSET_FIXTURE_KEY"},
             "protocol":match name{"chat"|"gemini"|"anthropic"=>name,_=>"responses"},"free":name=="flat"
         }));
@@ -555,4 +558,29 @@ echo '{"analysis":{"prediction":"gpt-4.1-mini","probability":0.97},"tokenizer":{
     assert_eq!(run["results"][0]["details"]["behavioral"], "SuspectedSwap");
     assert_eq!(run["results"][0]["details"]["identity"][0], "Exact");
     assert_eq!(run["results"][0]["details"]["externalUsage"]["input"], 0);
+}
+
+#[tokio::test]
+async fn hidden_system_prompt_over_estimate_still_scores_and_reconciles() {
+    let s = Setup::new(json!({})).await;
+    let run = &s
+        .cli(&[
+            "pelican",
+            "--channel",
+            "sysprompt",
+            "--tier",
+            "quick",
+            "--seed",
+            "0",
+        ])
+        .await[0];
+    assert_ne!(run["status"], "ERROR", "{run}");
+    assert_eq!(run["usage"]["input"], 4200);
+    assert_eq!(run["samples"][0]["overEstimate"], true);
+    assert!(run["results"][0]["artifactId"].is_i64());
+    let budgeted: i64 = s
+        .db()
+        .query_row("SELECT tokens FROM probe_budget LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(budgeted, 4232);
 }

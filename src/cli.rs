@@ -111,6 +111,15 @@ fn show(v: Option<impl Display>) -> String {
     v.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+fn write_stdout(text: &str) -> Result<()> {
+    use std::io::Write;
+    match writeln!(std::io::stdout().lock(), "{text}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[derive(Subcommand)]
 enum Breaker {
     Status {
@@ -223,7 +232,7 @@ pub async fn run() -> Result<()> {
                 "audits":storage::values(&db,"SELECT payload FROM audits ORDER BY id DESC LIMIT ?",[limit.min(1000)])?,
                 "verify":reports
             });
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            write_stdout(&serde_json::to_string_pretty(&report)?)?;
         }
         Command::Breaker { command } => {
             let report = match command {
@@ -235,25 +244,24 @@ pub async fn run() -> Result<()> {
                     breaker::restore(&mut db, &cfg, &channel, apply).await?
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            write_stdout(&serde_json::to_string_pretty(&report)?)?;
         }
         Command::Doctor => {
             let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             anyhow::ensure!(check == "ok", "SQLite: {check}");
-            println!(
+            write_stdout(&format!(
                 "SQLite {check} | {} channels | admin={} | Telegram={}",
                 cfg.channels.len(),
                 cfg.admin.enabled,
                 cfg.notifications.telegram.enabled
-            );
+            ))?;
         }
-        Command::Channels { .. } => println!(
-            "{}",
-            serde_json::to_string_pretty(&web::channels(&db, &cfg)?)?
-        ),
+        Command::Channels { .. } => {
+            write_stdout(&serde_json::to_string_pretty(&web::channels(&db, &cfg)?)?)?;
+        }
         Command::Notify { .. } => {
             notify::test(&cfg.notifications).await?;
-            println!("Telegram delivered");
+            write_stdout("Telegram delivered")?;
         }
         Command::Baseline { command } => {
             let value = match command {
@@ -262,12 +270,21 @@ pub async fn run() -> Result<()> {
                 Baseline::Diff { id, other } => storage::diff(&db, id, other)?,
                 Baseline::Activate { id } => storage::activate(&mut db, id)?,
             };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            write_stdout(&serde_json::to_string_pretty(&value)?)?;
         }
         Command::Migrate { from_v2 } => {
-            println!("Imported {}", storage::migrate(&mut db, &from_v2)?)
+            write_stdout(&format!(
+                "Imported {}",
+                storage::migrate(&mut db, &from_v2)?
+            ))?;
         }
-        Command::Export { .. } => storage::export(&db, std::io::stdout().lock())?,
+        Command::Export { .. } => match storage::export(&db, std::io::stdout().lock()) {
+            Ok(()) => {}
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe) => {}
+            Err(e) => return Err(e),
+        },
         Command::Probe {
             probe,
             channel,
@@ -299,7 +316,7 @@ pub async fn run() -> Result<()> {
                 req.target(&cfg)?;
             }
             for req in &jobs {
-                println!("{}", crate::scheduler::run(&cfg, req).await?)
+                write_stdout(&crate::scheduler::run(&cfg, req).await?.to_string())?;
             }
         }
         Command::Verify {

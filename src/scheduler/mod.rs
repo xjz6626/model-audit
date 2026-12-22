@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
-    daily_tokens: u64,
-    daily_cost: f64,
+    pub(crate) daily_tokens: u64,
+    pub(crate) daily_cost: f64,
     pub input_per_million: f64,
     pub output_per_million: f64,
     pub timeout_seconds: u64,
@@ -151,7 +151,7 @@ async fn process(cfg: &ServerConfig, q: &Request, id: i64, recovery: bool) -> Re
     };
     let token = CancellationToken::new();
     let result = {
-        let future = runner.execute(id, token.clone());
+        let future = runner.execute(id, &day, token.clone());
         tokio::pin!(future);
         loop {
             tokio::select! {
