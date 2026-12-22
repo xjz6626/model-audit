@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Model Audit</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+<div class="wrap bar">
+<svg width="34" height="34" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M5 17h6l3-9 4 16 3-10 2 3h4" fill="none" stroke="var(--surface)" stroke-linejoin="round" stroke-width="2.5"/></svg>
+<strong>Model Audit</strong><small>v3</small>
+<span id="sync" role="status"></span>
+<button id="refresh">Refresh</button>
+</div>
+<nav class="wrap" aria-label="Dashboard"></nav>
+</header>
+<main class="wrap">
+<div class="bar"><h1></h1><select aria-label="Channel" hidden></select></div>
+<form hidden><label>Admin token <input type="password" required autocomplete="current-password"></label><button>Connect</button></form>
+<p id="error" role="alert"></p>
+<div id="view"></div>
+</main>
+</body>
+</html>

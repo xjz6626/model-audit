@@ -1,96 +1,59 @@
 mod telemetry;
-
 use crate::{
-    config::{self, ALERTS, AUDIT, BASELINES},
-    detector,
-    types::{Alert, Audit, Baselines, Protocol, Provider, ServerConfig},
-    verify_fpd,
+    config, detector, notify,
+    storage::{self, Writer},
+    types::{Audit, AuditSource, Protocol, Provider, ServerConfig},
+    web,
 };
 use anyhow::Result;
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Body,
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{self, BufReader, Read},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 use telemetry::{Metadata, Sse};
-use tokio::{
-    net::TcpListener,
-    sync::mpsc,
-    task::{JoinHandle, spawn_blocking},
-};
-
-#[derive(Default, Serialize)]
-struct Counters {
-    requests: u64,
-    audited: u64,
-    alerts: usize,
-}
+use tokio::{net::TcpListener, task::spawn_blocking};
 
 struct Proxy {
     started: Instant,
-    upstream: String,
+    cfg: Arc<ServerConfig>,
     client: reqwest::Client,
-    counters: Mutex<BTreeMap<Provider, Counters>>,
+    writer: Writer,
 }
-
 impl Proxy {
     fn info(&self) -> Value {
-        json!({"ok":true,"pid":std::process::id(),"uptimeSec":self.started.elapsed().as_secs(),
-            "counters":*self.counters.lock().unwrap()})
+        json!({"ok":true,"pid":std::process::id(),"uptimeSec":self.started.elapsed().as_secs(),"counters":*self.writer.counts.lock().unwrap(),"audit_dropped_total":self.writer.dropped.load(Ordering::Relaxed)})
     }
-
-    fn persist(&self, mut r: Audit) -> Result<()> {
-        let _lock = config::lock()?;
-        let cfg = config::load()?;
-        let key = config::api_key()?;
-        r.ts = config::now();
-        r.provider = detector::classify(
-            r.requested_model.as_deref().or(r.returned_model.as_deref()),
-            r.protocol,
-        );
-        if detector::eligible(&r) {
-            let mut store: Baselines = config::read(BASELINES)?;
-            r.alerts = detector::evaluate(&r, &mut store, &cfg.anomaly);
-            config::write(BASELINES, &store)?;
-        }
-        config::append(AUDIT, &r, &key)?;
-        for alert in &r.alerts {
-            config::append(
-                ALERTS,
-                &json!({
-                    "ts":r.ts,"source":"proxy","provider":r.provider,"type":alert.kind,"severity":alert.severity,
-                    "requestedModel":r.requested_model,"returnedModel":r.returned_model,"message":alert.message,
-                    "details":{"path":r.path,"ttftMs":r.ttft_ms,"tps":r.tps,"outputTokens":r.output_tokens,
-                    "reasoningTokens":r.reasoning_tokens,"thinkingBlocks":r.thinking_blocks,
-                    "headersFingerprint":r.headers_fingerprint,"responseId":r.response_id}
-                }),
-                &key,
-            )?;
-        }
-        {
-            let mut counts = self.counters.lock().unwrap();
-            let counter = counts.get_mut(&r.provider).unwrap();
-            counter.audited += 1;
-            counter.alerts += r.alerts.len();
-        }
-        if r.alerts.iter().any(Alert::hard) {
-            verify_fpd::background(cfg, r.provider, r.requested_model)?;
-        }
-        Ok(())
+    async fn stats(&self) -> Result<Value> {
+        self.writer.flush().await?;
+        let mut info = self.info();
+        spawn_blocking(move || {
+            let db = storage::open()?;
+            info["recentAlerts"] = json!(storage::values(&db,
+                "SELECT payload FROM evidence WHERE source='front' ORDER BY id DESC LIMIT 10", [])?);
+            let mut models = json!({});
+            let sql = "SELECT json_object(
+                'key',json_extract(payload,'$.provider')||'::'||lower(json_extract(payload,'$.requestedModel')),
+                'sampleCount',sum(completed AND json_array_length(payload,'$.alerts')=0))
+                FROM audits WHERE source='front' AND model!=''
+                GROUP BY json_extract(payload,'$.provider'),json_extract(payload,'$.requestedModel') LIMIT 500";
+            for row in storage::values(&db, sql, [])? {
+                models[row["key"].as_str().unwrap()] = row.clone();
+            }
+            info["baselines"]=json!({"models":models});
+            Ok(info)
+        }).await?
     }
 }
-
 fn safe_headers(headers: &HeaderMap) -> (BTreeMap<String, String>, String) {
     let mut safe = BTreeMap::new();
     for name in [
@@ -116,7 +79,10 @@ fn safe_headers(headers: &HeaderMap) -> (BTreeMap<String, String>, String) {
                 .iter()
                 .map(|v| String::from_utf8_lossy(v.as_bytes()))
                 .collect::<Vec<_>>();
-            safe.insert(name.to_owned(), values.join(", "));
+            safe.insert(
+                name.to_owned(),
+                config::redact(&values.join(", ").chars().take(256).collect::<String>(), ""),
+            );
         }
     }
     let mut parts = vec![];
@@ -175,38 +141,24 @@ fn strip_hop(headers: &mut HeaderMap) {
     }
 }
 
-// A bounded side channel lets serde skip large input fields without collecting the HTTP body.
-struct ChunkReader {
-    chunks: mpsc::Receiver<Bytes>,
-    current: Bytes,
+const JSON_CAP: usize = 256 * 1024;
+#[derive(Default)]
+struct Buffer {
+    body: Vec<u8>,
+    capped: bool,
 }
-
-impl Read for ChunkReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.current.is_empty() {
-            let Some(chunk) = self.chunks.blocking_recv() else {
-                return Ok(0);
-            };
-            self.current = chunk;
+impl Buffer {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.capped {
+            return;
         }
-        let n = buf.len().min(self.current.len());
-        buf[..n].copy_from_slice(&self.current.split_to(n));
-        Ok(n)
+        if self.body.len() + bytes.len() > JSON_CAP {
+            self.capped = true;
+            self.body.clear();
+        } else {
+            self.body.extend_from_slice(bytes);
+        }
     }
-}
-
-fn json_reader<T: DeserializeOwned + Send + 'static>()
--> (mpsc::Sender<Bytes>, JoinHandle<Option<T>>) {
-    let (tx, chunks) = mpsc::channel(4);
-    let job = spawn_blocking(move || {
-        let reader = ChunkReader {
-            chunks,
-            current: Bytes::new(),
-        };
-        // Arbitrary or truncated bodies are valid proxy traffic; only JSON participates in extraction.
-        serde_json::from_reader(BufReader::new(reader)).ok()
-    });
-    (tx, job)
 }
 
 struct Inspection {
@@ -214,90 +166,140 @@ struct Inspection {
     record: Audit,
     started: Instant,
     sse: Sse,
+    is_sse: bool,
 }
-
-// A client disconnect drops the response stream before EOF. Commit partial telemetry once.
 struct Pending(Option<Inspection>);
 impl Pending {
-    fn finish(&mut self) -> JoinHandle<()> {
-        let mut audit = self.0.take().unwrap();
-        let elapsed = audit.started.elapsed();
-        spawn_blocking(move || {
-            audit.sse.finish(&mut audit.record, elapsed);
-            if let Err(e) = audit.proxy.persist(audit.record) {
-                eprintln!("audit: {e:#}");
-            }
-        })
+    fn finish(&mut self, reason: &str) {
+        let mut a = self.0.take().unwrap();
+        let r = &mut a.record;
+        a.sse.finish(r, a.started.elapsed());
+        let reason = if reason != "eof" {
+            reason
+        } else if !(200..300).contains(&r.status) {
+            "http_error"
+        } else if r.error_schema.is_some() {
+            "upstream_error"
+        } else if r.parse_capped {
+            "parse_cap"
+        } else if a.is_sse && !a.sse.terminal
+            || matches!(
+                r.stop_reason.as_deref(),
+                Some("failed" | "incomplete" | "cancelled")
+            )
+        {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        r.completed = reason == "completed";
+        r.termination_reason = reason.into();
+        if matches!(
+            reason,
+            "http_error" | "stream_error" | "upstream_error" | "incomplete"
+        ) && r.error_schema.is_none()
+        {
+            r.error_schema = Some(reason.into());
+        }
+        r.signature_complete = r.completed && r.signature_kind.is_some();
+        if let Some(valid) = &mut r.signature_format_valid {
+            *valid &= r.signature_length >= 4 && r.signature_length % 4 != 1;
+        }
+        if r.error_schema.is_some() {
+            // Do not retain arbitrary error body fields masquerading as model metadata.
+            r.returned_model = None;
+            r.response_id = None;
+            r.stop_reason = None;
+        }
+        r.ts = config::now();
+        a.proxy.writer.submit(a.record);
     }
 }
-
 impl Drop for Pending {
     fn drop(&mut self) {
         if self.0.is_some() {
-            drop(self.finish());
+            self.finish("client_disconnect");
         }
     }
 }
 
-fn audited_body(upstream: reqwest::Response, audit: Inspection, is_sse: bool) -> Body {
+fn audited_body(upstream: reqwest::Response, audit: Inspection) -> Body {
     let mut pending = Pending(Some(audit));
     Body::from_stream(async_stream::stream! {
         let mut chunks = upstream.bytes_stream();
-        let json = (!is_sse).then(json_reader::<Value>);
+        let mut json = Buffer::default();
         while let Some(chunk) = chunks.next().await {
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
+                    pending.finish("stream_error");
                     yield Err(e);
-                    break;
+                    return;
                 }
             };
-            if let Some((tx, _)) = &json {
-                // The parser closes its receiver early for non-JSON traffic.
-                let _ = tx.send(bytes.clone()).await;
+            let a = pending.0.as_mut().unwrap();
+            let ms = a.started.elapsed().as_secs_f64() * 1000.;
+            if a.is_sse {
+                a.sse.feed(&mut a.record, &bytes, ms);
             } else {
-                let audit = pending.0.as_mut().unwrap();
-                let ms = audit.started.elapsed().as_secs_f64() * 1000.0;
-                audit.sse.feed(&mut audit.record, &bytes, ms);
+                if !bytes.is_empty() {
+                    a.record.ttft_any_ms.get_or_insert(ms.round() as u64);
+                }
+                json.push(&bytes);
             }
             yield Ok(bytes);
         }
-        if let Some((tx, job)) = json {
-            drop(tx);
-            if let Some(data) = job.await.expect("JSON reader failed") {
-                telemetry::json_body(&mut pending.0.as_mut().unwrap().record, &data);
+        let a = pending.0.as_mut().unwrap();
+        if !a.is_sse {
+            a.record.parse_capped |= json.capped;
+            if let Ok(body) = serde_json::from_slice::<Value>(&json.body) {
+                telemetry::json_body(&mut a.record, &body);
+                if a.record.visible_text_bytes > 0 {
+                    a.record.ttft_visible_ms = Some(a.started.elapsed().as_millis() as u64);
+                }
+            } else if !json.capped && (200..300).contains(&a.record.status) {
+                pending.finish("invalid_json");
+                return;
             }
         }
-        pending.finish().await.expect("audit worker failed");
+        pending.finish("eof");
     })
 }
 
-async fn handle(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
+async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path();
-    if path == "/_audit/health" {
+    if !downstream && path == "/_audit/health" {
         let mut info = proxy.info();
-        info["upstream"] = json!(proxy.upstream);
+        info["upstream"] = json!(config::public_upstream(&proxy.cfg));
         return Json(info).into_response();
     }
-    if path == "/_audit/stats" {
-        return match spawn_blocking(move || -> Result<_> {
-            let _lock = config::lock()?;
-            let mut info = proxy.info();
-            info["baselines"] = json!(config::read::<Baselines>(BASELINES)?);
-            info["recentAlerts"] = json!(config::tail::<Value>(ALERTS, 10)?);
-            Ok(info)
-        })
-        .await
-        .unwrap()
-        {
-            Ok(info) => Json(info).into_response(),
+    if !downstream && path == "/_audit/stats" {
+        if proxy.cfg.admin.bearer_token.is_some() || proxy.cfg.admin.bearer_token_env.is_some() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return match proxy.stats().await {
+            Ok(v) => Json(v).into_response(),
             Err(e) => {
-                eprintln!("stats: {e:#}");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                eprintln!("stats: {e}");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
         };
     }
+    let (channel, path) = if let Some(tail) = path.strip_prefix("/u/") {
+        if proxy.cfg.downstream.enabled != downstream {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let slug = tail.split('/').next().unwrap();
+        let Some(c) = proxy.cfg.channels.iter().find(|c| c.slug == slug) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (Some(c), &tail[slug.len()..])
+    } else if downstream || path == "/u" {
+        return StatusCode::NOT_FOUND.into_response();
+    } else {
+        (None, path)
+    };
     if parts
         .headers
         .get(header::UPGRADE)
@@ -314,79 +316,115 @@ async fn handle(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
     let protocol = telemetry::protocol(path);
     let mut record = Audit {
         method: parts.method.to_string(),
-        path: path.to_owned(),
+        path: config::redact(path, ""),
         protocol,
-        source: "proxy".to_owned(),
+        channel_slug: channel.map(|c| c.slug.clone()),
+        source: if channel.is_some() {
+            AuditSource::Channel
+        } else {
+            AuditSource::Front
+        },
         ..Default::default()
     };
-    let route = parts.uri.path_and_query().map_or("/", |v| v.as_str());
-    let target = format!("{}{route}", proxy.upstream);
+    let base = channel.map_or(&proxy.cfg.upstream, |c| &c.upstream);
+    let mut target = reqwest::Url::parse(base).unwrap();
+    // set_path leaves the authority from the registry intact, including for a path starting with //.
+    target.set_path(&format!(
+        "{}{}",
+        target.path().trim_end_matches('/'),
+        if path.is_empty() { "/" } else { path }
+    ));
+    if let Some(q) = parts.uri.query() {
+        let query = target
+            .query()
+            .map_or_else(|| q.to_owned(), |old| format!("{old}&{q}"));
+        target.set_query(Some(&query));
+    }
     strip_hop(&mut parts.headers);
     let mut builder = proxy.client.request(parts.method.clone(), target);
-    let mut metadata = None;
+    let metadata = Arc::new(Mutex::new(Buffer::default()));
     if !matches!(parts.method, Method::GET | Method::HEAD) {
-        let body = if protocol == Protocol::Other {
-            reqwest::Body::wrap_stream(body.into_data_stream())
-        } else {
-            let (tx, job) = json_reader::<Metadata>();
-            metadata = Some(job);
-            reqwest::Body::wrap_stream(body.into_data_stream().then(move |item| {
-                let tx = tx.clone();
-                async move {
-                    if let Ok(bytes) = &item {
-                        // Invalid JSON ends metadata extraction, never forwarding.
-                        let _ = tx.send(bytes.clone()).await;
-                    }
-                    item
+        let capture = metadata.clone();
+        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream().inspect(
+            move |item| {
+                if protocol != Protocol::Other
+                    && let Ok(bytes) = item
+                {
+                    capture.lock().unwrap().push(bytes);
                 }
-            }))
-        };
-        builder = builder.body(body);
+            },
+        )));
     } else {
         parts.headers.remove(header::CONTENT_LENGTH);
     }
     let result = builder.headers(parts.headers).send().await;
-    record.headers_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
-    let meta = match metadata {
-        Some(job) => job.await.unwrap().unwrap_or_default(),
-        None => Metadata::default(),
+    record.headers_ms = started.elapsed().as_millis() as u64;
+    {
+        let buf = metadata.lock().unwrap();
+        record.parse_capped = buf.capped;
+        serde_json::from_slice::<Metadata>(&buf.body)
+            .unwrap_or_default()
+            .apply(&mut record);
+    }
+    record.provider = match channel.and_then(|c| c.provider.as_deref()) {
+        Some("cc-aws" | "anthropic" | "claude") => Provider::CcAws,
+        Some("codex-relay" | "openai" | "codex") => Provider::CodexRelay,
+        Some("grok-relay" | "grok") => Provider::GrokRelay,
+        _ => detector::classify(record.requested_model.as_deref(), protocol),
     };
-    meta.apply(&mut record);
-    let provider = detector::classify(record.requested_model.as_deref(), protocol);
     proxy
-        .counters
+        .writer
+        .counts
         .lock()
         .unwrap()
-        .get_mut(&provider)
+        .get_mut(&record.provider)
         .unwrap()
         .requests += 1;
     let upstream = match result {
         Ok(resp) => resp,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"error":{"type":"proxy_upstream_error",
-            "message":format!("model-audit upstream unreachable: {}",e.without_url())}})),
-            )
-                .into_response();
+        Err(_) => {
+            record.status = 502;
+            record.ts = config::now();
+            record.total_ms = record.headers_ms;
+            record.termination_reason = "connection_failure".into();
+            record.error_schema = Some("connection_failure".into());
+            proxy.writer.submit(record);
+            let error =
+                json!({"error":{"type":"proxy_upstream_error","message":"upstream unreachable"}});
+            return (StatusCode::BAD_GATEWAY, Json(error)).into_response();
         }
     };
     let status = upstream.status();
     let mut headers = upstream.headers().clone();
     strip_hop(&mut headers);
     headers.remove(header::CONTENT_LENGTH);
-    let body = if protocol == Protocol::Other
-        || parts.method == Method::HEAD
+    record.status = status.as_u16();
+    (record.response_headers, record.headers_fingerprint) = safe_headers(&headers);
+    let body = if parts.method == Method::HEAD
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
     {
+        record.ts = config::now();
+        record.completed = status.is_success();
+        record.total_ms = record.headers_ms;
+        record.termination_reason = if record.completed {
+            "no_content"
+        } else {
+            "http_error"
+        }
+        .into();
+        if !record.completed {
+            record.error_schema = Some("http_error".into());
+        }
+        proxy.writer.submit(record);
+        Body::empty()
+    } else if protocol == Protocol::Other && status.is_success() {
         Body::from_stream(upstream.bytes_stream())
     } else {
-        record.status = status.as_u16();
-        (record.response_headers, record.headers_fingerprint) = safe_headers(&headers);
         let is_sse = record
             .response_headers
             .get("content-type")
             .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
+        record.stream |= is_sse;
         audited_body(
             upstream,
             Inspection {
@@ -394,13 +432,12 @@ async fn handle(State(proxy): State<Arc<Proxy>>, req: Request) -> Response {
                 record,
                 started,
                 sse: Sse::default(),
+                is_sse,
             },
-            is_sse,
         )
     };
     (status, headers, body).into_response()
 }
-
 async fn shutdown() {
     #[cfg(unix)]
     {
@@ -412,49 +449,86 @@ async fn shutdown() {
     tokio::signal::ctrl_c().await.unwrap();
 }
 
+fn prune(days: u32, budget: u64) -> Result<()> {
+    storage::prune(&mut storage::open()?, days, budget)?;
+    config::prune(days)?;
+    Ok(())
+}
 pub async fn serve(cfg: ServerConfig) -> Result<()> {
     let days = cfg.retention_days;
-    config::prune(days)?;
+    let budget = cfg.max_disk_bytes;
+    prune(days, budget)?;
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-            if let Err(e) = spawn_blocking(move || config::prune(days)).await.unwrap() {
+            if let Err(e) = spawn_blocking(move || prune(days, budget)).await.unwrap() {
                 eprintln!("prune: {e:#}");
             }
         }
     });
-    let listener = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port)).await?;
+    let cfg = Arc::new(cfg);
+    let (writer, worker) = Writer::start(cfg.clone())?;
     let proxy = Arc::new(Proxy {
         started: Instant::now(),
-        upstream: cfg.upstream.trim_end_matches('/').to_owned(),
+        cfg: cfg.clone(),
+        writer: writer.clone(),
         client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(4)
             .build()?,
-        counters: Mutex::new(
-            [
-                Provider::CcAws,
-                Provider::CodexRelay,
-                Provider::GrokRelay,
-                Provider::Other,
-            ]
-            .into_iter()
-            .map(|p| (p, Counters::default()))
-            .collect(),
-        ),
     });
+    let main = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port)).await?;
+    let addr = main.local_addr()?;
+    let mut listeners = vec![(
+        main,
+        Router::new()
+            .fallback(handle)
+            .with_state((proxy.clone(), false)),
+    )];
+    for (listener, admin) in [(&cfg.downstream, false), (&cfg.admin, true)] {
+        if listener.enabled {
+            let socket =
+                TcpListener::bind((listener.listen_host.as_str(), listener.listen_port)).await?;
+            let app = if admin {
+                web::router(cfg.clone(), writer.dropped.clone())?
+            } else {
+                Router::new()
+                    .fallback(handle)
+                    .with_state((proxy.clone(), true))
+            };
+            eprintln!(
+                "{} http://{}",
+                if admin { "admin" } else { "downstream" },
+                socket.local_addr()?
+            );
+            listeners.push((socket, app));
+        }
+    }
+    notify::start(cfg.notifications.clone());
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    for (listener, app) in listeners {
+        let mut signal = signal.clone();
+        tasks.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    signal.changed().await.unwrap();
+                })
+                .await
+        });
+    }
     println!(
-        "[model-audit-vps] listening http://{} -> {} (pid={})",
-        listener.local_addr()?,
-        proxy.upstream,
+        "[model-audit] listening http://{addr} (pid={})",
         std::process::id()
     );
-    let app = Router::new().fallback(handle).with_state(proxy);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await?;
-    Ok(())
+    tokio::select! {_=shutdown()=>{},res=tasks.join_next()=>{res.unwrap()??;}}
+    stop.send(true)?;
+    while let Some(task) = tasks.join_next().await {
+        task??;
+    }
+    writer.stop()?;
+    worker.join().expect("audit writer panicked")
 }
-
 #[cfg(test)]
 mod tests;

@@ -43,17 +43,29 @@ pub enum AlertType {
     HeaderShift,
     IdPrefixShift,
     FpdDegradation,
+    ReasoningShrinking,
+    ThinkingShrinking,
+    SignatureMissing,
+    SignatureFormat,
+    BillingDrop,
+    CacheCollapse,
+    TtftDrift,
+    SseCadenceShift,
+    ErrorSchemaShift,
+    Availability,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Low,
     Medium,
     High,
+    Critical,
+    Recovery,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
     #[serde(rename = "type")]
     pub kind: AlertType,
@@ -82,7 +94,28 @@ impl Alert {
 #[serde(rename_all = "camelCase")]
 pub struct Audit {
     pub ts: String,
-    pub source: String,
+    pub source: AuditSource,
+    pub channel_slug: Option<String>,
+    pub completed: bool,
+    pub termination_reason: String,
+    pub parse_capped: bool,
+    pub ttft_any_ms: Option<u64>,
+    pub ttft_visible_ms: Option<u64>,
+    pub visible_text_bytes: usize,
+    pub visible_text_chars: usize,
+    pub tool_argument_bytes: usize,
+    pub signature_kind: Option<String>,
+    pub signature_length: usize,
+    pub signature_fragment_count: usize,
+    pub signature_format_valid: Option<bool>,
+    pub signature_complete: bool,
+    pub inter_event_ms_p50: Option<f64>,
+    pub inter_event_ms_p95: Option<f64>,
+    pub chunk_bytes_p50: Option<f64>,
+    pub chunk_bytes_p95: Option<f64>,
+    pub burst_ratio: Option<f64>,
+    pub empty_delta_ratio: Option<f64>,
+    pub error_schema: Option<String>,
     pub provider: Provider,
     pub protocol: Protocol,
     pub method: String,
@@ -117,6 +150,7 @@ pub struct Audit {
     pub alerts: Vec<Alert>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Baseline {
@@ -137,12 +171,14 @@ pub struct Baseline {
     pub updated_at: String,
 }
 
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 pub struct Baselines {
     pub version: u8,
     pub models: BTreeMap<String, Baseline>,
 }
 
+#[cfg(test)]
 impl Default for Baselines {
     fn default() -> Self {
         Self {
@@ -152,14 +188,14 @@ impl Default for Baselines {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     pub model: String,
     pub score: f64,
     pub rank: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyRecord {
     pub ts: String,
@@ -176,15 +212,25 @@ pub struct VerifyRecord {
     pub top_candidates: Vec<Candidate>,
     pub tokenizer_verdict: Option<serde_json::Value>,
     pub suspected_swap: bool,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub channel_slug: Option<String>,
     pub verdict_note: String,
     pub raw_output_file: Option<std::path::PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
+    pub channels: Vec<ChannelConfig>,
+    pub downstream: Listener,
+    pub admin: Listener,
+    pub notifications: Notifications,
+    pub max_disk_bytes: u64,
+    pub legacy_jsonl: bool,
     pub listen_host: String,
     pub listen_port: u16,
     pub upstream: String,
@@ -196,7 +242,7 @@ pub struct ServerConfig {
     pub anomaly: Anomaly,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Models {
     pub cc_model: String,
@@ -204,7 +250,7 @@ pub struct Models {
     pub grok_model: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Anomaly {
     pub warmup_samples: usize,
@@ -238,4 +284,70 @@ fn js_fixed_precision() {
     assert_eq!(fixed(1.25, 1), 1.3);
     assert_eq!(fixed(2.675, 2), 2.67);
     assert_eq!(fixed(1.125, 2), 1.13);
+}
+
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditSource {
+    #[default]
+    Front,
+    Channel,
+    Probe,
+    Legacy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listener {
+    pub enabled: bool,
+    pub listen_host: String,
+    pub listen_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelConfig {
+    pub slug: String,
+    pub upstream: String,
+    pub provider: Option<String>,
+    pub api_key_env: Option<String>,
+    pub new_api_channel_id: Option<u64>,
+    #[serde(default)]
+    pub free: bool,
+    #[serde(default)]
+    pub allowed_aliases: Aliases,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Aliases {
+    Names(Vec<String>),
+    Pairs(BTreeMap<String, Vec<String>>),
+}
+impl Default for Aliases {
+    fn default() -> Self {
+        Self::Names(vec![])
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notifications {
+    pub telegram: Telegram,
+    pub webhook: Webhook,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Telegram {
+    pub enabled: bool,
+    pub bot_token_env: String,
+    pub chat_id: serde_json::Value,
+    pub api_base: String,
+    pub proxy: Option<String>,
+    pub parse_mode: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Webhook {
+    pub enabled: bool,
+    pub url: String,
 }

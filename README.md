@@ -1,4 +1,4 @@
-# Model Audit
+# Model Audit v3
 
 `model-audit` 是 Rust 单文件 HTTP 反向代理。默认链路为 `客户端 → 127.0.0.1:3426 → http://127.0.0.1:3000`。代理转发请求方法、路径、查询参数、客户端鉴权头和正文，记录模型、用量、时延及推理信号。告警不拦截响应。被动审计和报告只需要编译后的可执行文件。
 
@@ -29,49 +29,86 @@ file "target/$TARGET/release/model-audit"
 
 将 `target/release/model-audit` 或 `target/$TARGET/release/model-audit`、`deploy/model-audit.service.example` 复制到 VPS 的临时部署目录。
 
+## 监听器与路由
+
+个人电脑只需要可执行文件和一个上游。把 `data/config.json` 的 `upstream` 设为供应商的 API 根地址，Claude Code、Codex 或 OpenCode 连接 `http://127.0.0.1:3426`。客户端继续发送鉴权头。如果客户端会附加 `/v1`，上游地址不要重复这一段。New API 完全可选。
+
+- 主监听器默认使用 `127.0.0.1:3426`。普通路径转发到 `upstream`。当 `downstream.enabled=false` 时，同一监听器也接受 `/u/{slug}/...`。
+- 设置 `downstream.enabled=true` 后，只有独立的 `127.0.0.1:3427` 监听器接受命名路由。可将 New API 的某个渠道地址设为 `http://127.0.0.1:3427/u/local-codex`。前置部署则把主监听器的 `upstream` 指向 New API。代理只转发到静态配置的 HTTP(S) 地址，移除渠道前缀，保留查询参数，不跟随上游重定向。
+- 新配置默认在 `http://127.0.0.1:3428` 提供管理页面。设置 `admin.bearerTokenEnv` 后，启动时从环境变量读取令牌，管理 API 校验 `Authorization: Bearer …`，网页在连接时提示输入。存在 Origin 时校验它与 Host 一致。配置也支持 `admin.bearerToken`。设置 `admin.enabled=false` 可关闭此监听器。
+- v2 单上游配置保留原端口和 JSONL 输出，默认不开管理端口。添加 `admin` 或 `channels` 后，按 v3 的默认值加载新增字段。设置 `legacyJsonl=true` 可继续镜像前置代理的审计与告警。
+
+以下配置可合并进 [config.example.json](config.example.json)。`apiKeyEnv` 仅用于主动核验，`newApiChannelId` 仅作为可选元数据保存。别名按请求模型声明，也可传入整个渠道共享的返回模型数组。
+
+```json
+{
+  "upstream": "https://api.openai.com",
+  "channels": [
+    {
+      "slug": "local-codex",
+      "upstream": "http://127.0.0.1:8000",
+      "provider": "openai",
+      "apiKeyEnv": "LOCAL_CODEX_KEY",
+      "free": true,
+      "allowedAliases": {"local-model": ["local-model-2026"]}
+    }
+  ],
+  "downstream": {"enabled": false},
+  "admin": {"enabled": true, "bearerTokenEnv": "MODEL_AUDIT_ADMIN_TOKEN"}
+}
+```
+
+## Telegram 与 Webhook
+
+在服务进程的环境中设置 `TELEGRAM_BOT_TOKEN`。将下面的 `chatId` 替换为目标会话。运行 `./model-audit notify test` 直接调用 Telegram 的 `sendMessage`。默认直连，使用 Clash 时将 `proxy` 设为本地 HTTP 代理地址，例如 `http://127.0.0.1:7890`。Webhook 单独启用，发送 JSON POST。
+
+```json
+{
+  "notifications": {
+    "telegram": {
+      "enabled": true,
+      "botTokenEnv": "TELEGRAM_BOT_TOKEN",
+      "chatId": "-1001234567890",
+      "apiBase": "https://api.telegram.org",
+      "proxy": null,
+      "parseMode": "HTML"
+    },
+    "webhook": {"enabled": false, "url": "https://example.org/audit"}
+  }
+}
+```
+
+Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。每个事件恢复时只入队一次。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。
+
 ## 代理与数据
 
-Tokio 和 Axum 处理入站 HTTP，reqwest 和 rustls 复用上游连接。正文按块转发，JSON 解析使用有界通道，SSE 解析只保留尚未处理的事件。代理不等待整条 SSE 响应再转发。WebSocket 升级请求返回 426。
+支持 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini v1beta。Gemini 流使用 `?alt=sse`。WebSocket 升级返回 426。JSON 解析上限为 256 KiB，SSE 单行 64 KiB、单事件 128 KiB，达到限制后继续转发正文，记录 `parseCapped`。审计不保存提示词、生成正文、签名内容、工具参数内容或原始错误消息。
 
-| 协议 | 路径 | 审计信号 |
-| --- | --- | --- |
-| Anthropic | `/v1/messages`，排除 `count_tokens` | thinking、签名、缓存读写、工具调用增量 |
-| OpenAI Responses | `/v1/responses` | reasoning、加密内容标记、文本和工具增量 |
-| OpenAI Chat Completions | `/v1/chat/completions` | reasoning_content、消息增量、用量 |
-| Gemini | `/v1beta/*` | 路径中的模型、modelVersion、thought、thoughtSignature、usageMetadata |
+SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 的队列提交记录，写线程最多每批 64 条或等待 200 ms。队列满时计入 `audit_dropped_total`。默认保留 7 天，`maxDiskBytes` 默认为 512 MiB，按 SQLite 已用页清理旧数据。Golden、未解决事件和待投递消息保留。WAL 临时空间、可选 JSONL 和核验原始文件单独占用磁盘。
 
-其他路径直接转发。Gemini 记录使用新增的 `protocol: "gemini"`，提供方通常为 `other`。逐事件统计 Gemini 流式请求时使用 `?alt=sse`。日志中的路径不含查询参数。审计仅保留响应头白名单、推理字符数和签名是否存在。
+升级时先从 v2 数据目录导入，再启动服务。导入以文件类型、行号和行内容计算 BLAKE3 标识，重复导入相同文件不会新增记录。历史记录标记为 `legacy`，不参与新基线。导出为每行一个 JSON 对象，`recordType` 区分 audit、alert、verify。
 
-| 相对路径 | 内容 |
-| --- | --- |
-| `data/config.json` | camelCase 配置，字段见 [ServerConfig](src/types.rs) |
-| `data/baselines.json` | 版本 1 的基线，按 `provider::model` 索引 |
-| `data/audit.jsonl`、`data/alerts.jsonl` | 每次审计和逐条告警 |
-| `data/verify.jsonl`、`data/fpd-runs/*.json` | 核验摘要和脱敏后的原始报告 |
-| `data/verify-cooldown.json` | 各提供方最近自动核验的 Unix 毫秒时间戳 |
+```sh
+./model-audit migrate --from-v2 ./data
+./model-audit channels list
+./model-audit doctor
+./model-audit export --format jsonl > history.jsonl
+./model-audit baseline list
+./model-audit baseline freeze --bucket '[null,"gpt-6.3-astra","responses","high",true,"small","front"]'
+./model-audit baseline diff 1
+./model-audit baseline diff 1 2
+./model-audit baseline activate 2
+```
 
-日志时间为 UTC，CLI 以北京时间显示。代理启动时及之后每 6 小时清理一次过期日志和原始报告，默认保留 7 天。无法解析日期的记录、基线和冷却时间保留。写入使用 `data/.lock` 协调进程，基线、冷却时间和清理后的日志通过同目录重命名替换。
+## 检测与评分
 
-两个内部接口均无鉴权。保持回环监听或限制访问。
+从 `baseline list` 复制实际的 `bucket`。每个桶按渠道、规范模型、协议、推理强度、流式标志、输入规模、来源分组。短窗口保留 20 个正常完成样本。首次冻结后自动激活第一版。后续冻结创建独立版本，需手动激活。单 ID 的 diff 对比当前短窗口，双 ID 比较两个版本。
 
-- `GET /_audit/health` 返回进程 PID、运行秒数、上游地址和各提供方的计数。此接口不探测上游。
-- `GET /_audit/stats` 返回进程信息、计数、基线和最近 10 条告警。
+- 身份解析区分厂商、家族、版本、档位、快照和上下文。被动检测与 lmfpd 共用解析器。核验缺少置信度或置信度低于 60% 时记录 Inconclusive。启用 tokenizer 后，分词器不一致也参与判定。
+- 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
+- 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
-## 检测规则
-
-仅对带请求模型名的 2xx 审计记录执行检测。按提供方和规范化后的请求模型分别维护基线。以下为默认阈值。
-
-| 告警 | 触发条件 |
-| --- | --- |
-| `MODEL_MISMATCH` | 返回模型与请求模型不匹配。比较时考虑 AWS Quick 别名、Claude 家族、Codex 前缀和版本后缀。 |
-| `REASONING_DROPPED` | 缺少思考块、思考文本和推理 token。Codex 请求 medium、high、xhigh 或 max 且输出 ≥80 token 即告警。其他提供方需启用思考、输出 ≥150 token，且历史思考率 ≥70% 或连续缺失 ≥3 次，排除 `aws-quick/fast`。 |
-| `TPS_ANOMALY_FAST` / `TPS_ANOMALY_SLOW` | 相对历史 TPS 中位数，单次 ≥2.4 倍或连续两次 ≥1.85 倍报过快，连续两次 ≤0.4 倍报过慢。 |
-| `HEADER_SHIFT` / `ID_PREFIX_SHIFT` | 响应头指纹或响应 ID 前缀偏离历史占比 ≥80% 的主值，至少需要 5 个历史样本。 |
-| `FPD_DEGRADATION` | 指纹核验首选模型不符合预期家族，且置信度 ≥60% 或未提供置信度。无评分时仅记录核验结果。 |
-
-TPS 样本要求输出 ≥40 token、速度在 (0, 2000) token/s 内，流式请求还需至少 2 个增量事件。累计 5 个合格样本后比较，窗口最多 50 个样本。模型不匹配或速度过快的记录不纳入基线。
-
-Responses 仅在首个增量之后至少有 300 ms 且可见输出 ≥20 token 时，用可见输出计算隐藏推理场景的 TPS。未提供增量的普通 JSON 响应没有 TTFT。
+管理页面包含 Overview、Channels、Trends、Alerts 和 Baselines。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
 
 ## CLI 和 lmfpd
 
@@ -81,6 +118,7 @@ Responses 仅在首个增量之后至少有 300 ms 且可见输出 ≥20 token �
 ./model-audit verify cc --count 3 --tokenizer
 ./model-audit verify codex --model MODEL --trigger manual
 ./model-audit verify grok -m MODEL
+./model-audit verify codex --channel local-codex --model MODEL --tokenizer
 ./model-audit verify all               # 与原版一致，只执行 cc 和 codex
 ./model-audit prune 7
 ./model-audit update-fpd
@@ -90,7 +128,7 @@ Responses 仅在首个增量之后至少有 300 ms 且可见输出 ≥20 token �
 
 核验读取环境变量 `MODEL_AUDIT_API_KEY`，未设置或为空时读取工作目录的 `.env`。可用 `install -m 600 .env.example .env` 创建新文件，再填入密钥。核验直接请求上游并消耗配额。`--count` 范围为 1 到 3，默认 3。`--trigger` 可取 `manual` 或 `auto-anomaly`。
 
-只有模型不匹配或速度过快会触发后台核验。仅允许 `freeProviders` 中的提供方，默认仅 `cc-aws`，每个提供方冷却 30 分钟。兼容读取 `autoVerifyPaidOnAnomaly`，该字段不能开启付费提供方的自动核验。只做被动审计时，将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
+前置代理中只有模型不匹配或速度过快会触发后台核验。仅允许 `freeProviders` 中的提供方，默认仅 `cc-aws`，每个提供方冷却 30 分钟。兼容读取 `autoVerifyPaidOnAnomaly`，该字段不能开启付费提供方的自动核验。只做被动审计时，将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
 
 ## systemd 部署
 

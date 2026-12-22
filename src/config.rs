@@ -1,20 +1,19 @@
 use crate::types::ServerConfig;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, ErrorKind, Write},
     path::Path,
     sync::LazyLock,
 };
 use tempfile::NamedTempFile;
 
 pub const CONFIG: &str = "data/config.json";
-pub const BASELINES: &str = "data/baselines.json";
 pub const AUDIT: &str = "data/audit.jsonl";
 pub const ALERTS: &str = "data/alerts.jsonl";
 pub const VERIFY: &str = "data/verify.jsonl";
@@ -26,11 +25,12 @@ pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+#[cfg(test)]
 pub fn bjt(ts: &str) -> String {
     DateTime::parse_from_rfc3339(ts).map_or_else(
         |_| ts.to_owned(),
         |dt| {
-            (dt.to_utc() + TimeDelta::hours(8))
+            (dt.to_utc() + chrono::TimeDelta::hours(8))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         },
@@ -42,6 +42,8 @@ fn merge(default: &mut Value, input: Value) {
         for (k, v) in fields {
             if let Some(old) = base.get_mut(k) {
                 merge(old, v.clone());
+            } else {
+                base.insert(k.clone(), v.clone());
             }
         }
     } else {
@@ -51,16 +53,74 @@ fn merge(default: &mut Value, input: Value) {
 
 pub fn parse_config(raw: &str) -> Result<ServerConfig> {
     let mut config: Value = serde_json::from_str(EXAMPLE)?;
-    let input: Value = serde_json::from_str(raw)?;
+    let mut input: Value = serde_json::from_str(raw)?;
     ensure!(input.is_object(), "configuration must be an object");
+    for name in ["admin", "downstream"] {
+        if let Some(obj) = input.get_mut(name).and_then(Value::as_object_mut) {
+            for (src, dst) in [
+                ("host", "listenHost"),
+                ("port", "listenPort"),
+                ("token", "bearerToken"),
+                ("tokenEnv", "bearerTokenEnv"),
+            ] {
+                if let Some(v) = obj.remove(src) {
+                    obj.insert(dst.into(), v);
+                }
+            }
+        }
+    }
+    if input.get("upstream").is_some()
+        && input.get("channels").is_none()
+        && input.get("admin").is_none()
+    {
+        config["legacyJsonl"] = json!(true);
+        config["admin"]["enabled"] = json!(false);
+    }
     merge(&mut config, input);
     let config: ServerConfig = serde_json::from_value(config)?;
-    let url = reqwest::Url::parse(&config.upstream)?;
+    let mut names = std::collections::HashSet::new();
+    for c in &config.channels {
+        ensure!(
+            !c.slug.is_empty()
+                && c.slug.len() <= 80
+                && c.slug != "front"
+                && c.slug
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                && names.insert(&c.slug),
+            "invalid or duplicate channel slug {}",
+            c.slug
+        );
+    }
+    let front = reqwest::Url::parse(&config.upstream)?;
     ensure!(
-        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        matches!(front.scheme(), "http" | "https") && front.host().is_some(),
         "expected an HTTP(S) upstream"
     );
+    for c in &config.channels {
+        let url = reqwest::Url::parse(&c.upstream)?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "expected an HTTP(S) base URL for {}",
+            c.slug
+        );
+    }
     Ok(config)
+}
+
+// A v2 upstream URL can carry userinfo or a query. Never publish these in health or reports.
+pub fn public_upstream(cfg: &ServerConfig) -> String {
+    let url = reqwest::Url::parse(&cfg.upstream).unwrap();
+    format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path().trim_end_matches('/')
+    )
 }
 
 pub fn load() -> Result<ServerConfig> {
@@ -164,7 +224,9 @@ pub fn append(path: &str, record: &impl Serialize, key: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn tail<T: DeserializeOwned>(path: &str, limit: usize) -> Result<Vec<T>> {
+    use std::io::{Read, Seek, SeekFrom};
     let Some(mut f) = open(path)? else {
         return Ok(vec![]);
     };
@@ -339,4 +401,39 @@ mod tests {
             "sk-[REDACTED]"
         );
     }
+}
+
+#[test]
+fn v2_and_static_registry() {
+    let v2 = parse_config(
+        r#"{"listenHost":"localhost","listenPort":3333,"upstream":"https://example.com/v1"}"#,
+    )
+    .unwrap();
+    assert_eq!(v2.listen_host, "localhost");
+    assert_eq!(v2.listen_port, 3333);
+    assert!(v2.legacy_jsonl);
+    assert!(v2.channels.is_empty() && !v2.admin.enabled);
+    let cfg = parse_config("{}").unwrap();
+    assert_eq!(cfg.listen_port, 3426);
+    assert_eq!(cfg.admin.listen_port, 3428);
+    assert_eq!(cfg.downstream.listen_port, 3427);
+    let channel = json!({"slug":"local-codex","upstream":"http://localhost:3100"});
+    assert!(parse_config(&json!({"channels":[channel,channel]}).to_string()).is_err());
+    for (slug, url) in [
+        ("x/y", "https://example.com"),
+        ("front", "http://localhost"),
+        ("x", "file:///tmp/"),
+    ] {
+        assert!(
+            parse_config(&json!({"channels":[{"slug":slug,"upstream":url}]}).to_string()).is_err()
+        );
+    }
+}
+
+#[test]
+fn v2_private_upstream_fields_are_not_published() {
+    let cfg =
+        parse_config(r#"{"upstream":"https://user:private@example.org/base/?api_key=private"}"#)
+            .unwrap();
+    assert_eq!(public_upstream(&cfg), "https://example.org/base");
 }

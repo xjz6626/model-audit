@@ -24,5 +24,32 @@
     "autoVerifyFreeOnAnomaly": true,
     "autoVerifyPaidOnAnomaly": false,
     "autoVerifyCooldownMinutes": 30
+  },
+  "channels": [],
+  "downstream": {
+    "enabled": false,
+    "listenHost": "127.0.0.1",
+    "listenPort": 3427
+  },
+  "admin": {
+    "enabled": true,
+    "listenHost": "127.0.0.1",
+    "listenPort": 3428
+  },
+  "maxDiskBytes": 536870912,
+  "legacyJsonl": false,
+  "notifications": {
+    "telegram": {
+      "enabled": false,
+      "botTokenEnv": "TELEGRAM_BOT_TOKEN",
+      "chatId": "",
+      "apiBase": "https://api.telegram.org",
+      "proxy": null,
+      "parseMode": null
+    },
+    "webhook": {
+      "enabled": false,
+      "url": ""
+    }
   }
 }

@@ -1,9 +1,14 @@
 mod cli;
 mod config;
 mod detector;
+mod health;
+mod identity;
+mod notify;
 mod proxy;
+mod storage;
 mod types;
 mod verify_fpd;
+mod web;
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {

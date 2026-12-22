@@ -115,7 +115,7 @@ fn json_extractors() {
     );
     assert_eq!(r.thinking_chars, 3);
     json_body(&mut r, &json!({"error":{"message":"test error"}}));
-    assert_eq!(r.error_message.as_deref(), Some("test error"));
+    assert_eq!(r.error_message.as_deref(), Some("upstream_error"));
     let mut r = audit(Gemini);
     json_body(
         &mut r,
@@ -219,7 +219,7 @@ fn responses_reasoning_items_and_stream_error() {
         (1, 7, Some(5), 3)
     );
     assert!(r.has_thinking_signature);
-    assert_eq!(r.error_message.as_deref(), Some("oops"));
+    assert_eq!(r.error_message.as_deref(), Some("upstream_error"));
     assert_eq!(r.stop_reason.as_deref(), Some("failed"));
 }
 
@@ -283,4 +283,83 @@ fn chat_and_gemini_streams() {
     );
     assert!(r.has_thinking_signature);
     assert_eq!(r.stop_reason.as_deref(), Some("STOP"));
+}
+
+#[test]
+fn bounded_parsers_and_cadence() {
+    let mut buf = Buffer::default();
+    buf.push(&vec![1; JSON_CAP]);
+    assert!(!buf.capped);
+    buf.push(&[1]);
+    assert!(buf.capped && buf.body.is_empty());
+    for chunk in [
+        vec![b'a'; 65537],
+        format!(
+            "data: {}\ndata: {}\ndata: {}",
+            "x".repeat(64000),
+            "x".repeat(64000),
+            "x".repeat(4000)
+        )
+        .into_bytes(),
+    ] {
+        let mut r = audit(Chat);
+        let mut s = Sse::default();
+        for slice in chunk.chunks(1024) {
+            s.feed(&mut r, slice, 1.);
+        }
+        assert!(r.parse_capped);
+    }
+    let mut r = audit(Chat);
+    let mut s = Sse::default();
+    for (ms, text) in [(10., ""), (11., "💡"), (50., "z")] {
+        s.feed(
+            &mut r,
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":text}}]})
+            )
+            .as_bytes(),
+            ms,
+        );
+    }
+    s.finish(&mut r, Duration::from_millis(100));
+    assert_eq!((r.visible_text_bytes, r.visible_text_chars), (5, 2));
+    assert_eq!(r.ttft_visible_ms, Some(11));
+    assert_eq!(r.inter_event_ms_p95, Some(39.));
+    assert_eq!(r.burst_ratio, Some(0.5));
+    assert_eq!(r.empty_delta_ratio, Some(1. / 3.));
+}
+
+#[test]
+fn distinct_signature_formats_and_fragments() {
+    let r = sse(
+        Anthropic,
+        &[
+            json!({"type":"content_block_delta","delta":{"type":"signature_delta","signature":"YW"}}),
+            json!({"type":"content_block_delta","delta":{"type":"signature_delta","signature":"Jj"}}),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        ],
+    );
+    assert_eq!(r.signature_kind.as_deref(), Some("claude"));
+    assert_eq!(
+        (
+            r.signature_length,
+            r.signature_fragment_count,
+            r.tool_argument_bytes
+        ),
+        (4, 2, 2)
+    );
+    let mut g = audit(Gemini);
+    json_body(
+        &mut g,
+        &json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"bad!"}]}}]}),
+    );
+    assert_eq!(g.signature_kind.as_deref(), Some("gemini"));
+    assert_eq!(g.signature_format_valid, Some(false));
+    let mut o = audit(Responses);
+    json_body(
+        &mut o,
+        &json!({"output":[{"type":"reasoning","encrypted_content":"YWJj"}]}),
+    );
+    assert_eq!(o.signature_kind.as_deref(), Some("openai_encrypted"));
 }

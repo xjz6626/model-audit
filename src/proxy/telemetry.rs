@@ -42,7 +42,7 @@ impl Metadata {
             _ => None,
         };
         if let Some(e) = self.output_config["effort"].as_str() {
-            r.requested_effort = Some(e.to_owned());
+            r.requested_effort = Some(e.chars().take(32).collect());
             r.requested_thinking.get_or_insert(e != "none");
         }
         if let Some(e) = self
@@ -50,7 +50,7 @@ impl Metadata {
             .as_str()
             .or_else(|| self.reasoning["effort"].as_str())
         {
-            r.requested_effort = Some(e.to_owned());
+            r.requested_effort = Some(e.chars().take(32).collect());
             r.requested_thinking = Some(e != "none");
         }
         if r.protocol == Protocol::Gemini {
@@ -60,7 +60,7 @@ impl Metadata {
             r.stream |= r.path.contains(":streamGenerateContent");
             let cfg = &self.generation["thinkingConfig"];
             if let Some(level) = cfg["thinkingLevel"].as_str() {
-                r.requested_effort = Some(level.to_owned());
+                r.requested_effort = Some(level.chars().take(32).collect());
                 r.requested_thinking = Some(!level.eq_ignore_ascii_case("none"));
             } else if let Some(budget) = cfg["thinkingBudget"].as_i64() {
                 r.requested_thinking = Some(budget != 0);
@@ -72,7 +72,9 @@ impl Metadata {
 }
 
 fn string(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_owned)
+    v.as_str()
+        .filter(|s| s.len() <= 512)
+        .map(|s| crate::config::redact(s, ""))
 }
 fn nonempty(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| !s.is_empty())
@@ -114,11 +116,68 @@ fn usage(r: &mut Audit, u: &Value) {
     }
 }
 
+fn visible(r: &mut Audit, text: &str, ms: Option<f64>) {
+    if text.is_empty() {
+        return;
+    }
+    r.visible_text_bytes += text.len();
+    r.visible_text_chars += text.chars().count();
+    if let Some(ms) = ms {
+        r.ttft_visible_ms.get_or_insert(ms.round() as u64);
+    }
+}
+fn signature(r: &mut Audit, kind: &str, v: &Value) {
+    let Some(text) = nonempty(v) else { return };
+    r.signature_kind = Some(kind.into());
+    r.signature_length += text.len();
+    r.signature_fragment_count += 1;
+    let raw = text.trim_end_matches('=');
+    let valid = text.len() - raw.len() <= 2
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'_'));
+    r.signature_format_valid = Some(r.signature_format_valid.unwrap_or(true) && valid);
+    // v2 presence flag. Only signatureKind determines which format was observed.
+    r.has_thinking_signature = true;
+}
+
+fn error(r: &mut Audit, d: &Value) {
+    let err = &d["error"];
+    if err.is_null() && r.status < 300 && d["type"] != "error" && d["type"] != "response.failed" {
+        return;
+    }
+    let shape = if err.is_object() {
+        "error.object"
+    } else if err.is_string() {
+        "error.string"
+    } else if d.is_object() {
+        "object"
+    } else {
+        "other"
+    };
+    let obj = if err.is_object() { err } else { d };
+    let fields = [
+        "type", "message", "code", "status", "param", "details", "detail",
+    ]
+    .into_iter()
+    .filter(|k| obj.get(*k).is_some())
+    .collect::<Vec<_>>();
+    r.error_schema = Some(format!("{shape}:{}", fields.join(",")));
+    r.error_message = Some("upstream_error".into());
+}
+
 fn block(r: &mut Audit, b: &Value) {
     if matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")) {
         r.thinking_blocks += 1;
         r.thinking_chars += b["thinking"].as_str().map_or(0, chars);
-        r.has_thinking_signature |= nonempty(&b["signature"]).is_some();
+        signature(r, "claude", &b["signature"]);
+    } else if b["type"] == "text" {
+        visible(r, b["text"].as_str().unwrap_or_default(), None);
+    } else if b["type"] == "tool_use"
+        && !b["input"].is_null()
+        && b["input"] != serde_json::json!({})
+    {
+        r.tool_argument_bytes += b["input"].to_string().len();
     }
 }
 
@@ -132,6 +191,9 @@ pub struct Timing {
 
 impl Timing {
     fn delta(&mut self, ms: f64, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         self.first.get_or_insert(ms);
         self.last = ms;
         self.count += 1;
@@ -143,6 +205,7 @@ impl Timing {
         let stream = self.first.map(|first| (total - first).max(0.0));
         r.total_ms = total.round() as u64;
         r.ttft_ms = self.first.map(|t| t.round() as u64);
+        r.ttft_any_ms = r.ttft_ms.or(r.ttft_any_ms);
         r.stream_duration_ms = stream.map(|t| t.round() as u64);
         r.sse_chunk_count = self.count;
         if self.count > 0 {
@@ -182,7 +245,7 @@ impl Timing {
 fn gemini(r: &mut Audit, d: &Value, mut timing: Option<(&mut Timing, f64)>) {
     update(&mut r.returned_model, &d["modelVersion"]);
     update(&mut r.response_id, &d["responseId"]);
-    update(&mut r.error_message, &d["error"]["message"]);
+    error(r, d);
     let u = &d["usageMetadata"];
     r.input_tokens = u["promptTokenCount"].as_u64().or(r.input_tokens);
     r.cached_input_tokens = u["cachedContentTokenCount"]
@@ -193,11 +256,16 @@ fn gemini(r: &mut Audit, d: &Value, mut timing: Option<(&mut Timing, f64)>) {
     let c = &d["candidates"][0];
     update(&mut r.stop_reason, &c["finishReason"]);
     for part in c["content"]["parts"].as_array().into_iter().flatten() {
-        r.has_thinking_signature |= nonempty(&part["thoughtSignature"]).is_some();
+        signature(r, "gemini", &part["thoughtSignature"]);
+        if let Some(args) = part["functionCall"].get("args") {
+            r.tool_argument_bytes += args.to_string().len();
+        }
         let text = part["text"].as_str().unwrap_or_default();
         if part["thought"] == true {
             r.thinking_blocks += 1;
             r.thinking_chars += chars(text);
+        } else {
+            visible(r, text, timing.as_ref().map(|(_, ms)| *ms));
         }
         if let Some((t, ms)) = &mut timing
             && !text.is_empty()
@@ -210,7 +278,7 @@ fn gemini(r: &mut Audit, d: &Value, mut timing: Option<(&mut Timing, f64)>) {
 pub fn json_body(r: &mut Audit, d: &Value) {
     update(&mut r.returned_model, &d["model"]);
     update(&mut r.response_id, &d["id"]);
-    update(&mut r.error_message, &d["error"]["message"]);
+    error(r, d);
     usage(r, &d["usage"]);
     match r.protocol {
         Protocol::Anthropic => {
@@ -224,13 +292,25 @@ pub fn json_body(r: &mut Audit, d: &Value) {
             for b in d["output"].as_array().into_iter().flatten() {
                 if b["type"] == "reasoning" {
                     r.thinking_blocks += 1;
-                    r.has_thinking_signature |= nonempty(&b["encrypted_content"]).is_some();
+                    signature(r, "openai_encrypted", &b["encrypted_content"]);
+                } else if b["type"] == "function_call" {
+                    r.tool_argument_bytes += b["arguments"].as_str().map_or(0, str::len);
+                } else {
+                    for c in b["content"].as_array().into_iter().flatten() {
+                        visible(r, c["text"].as_str().unwrap_or_default(), None);
+                    }
                 }
             }
         }
         Protocol::Chat => {
             let first = &d["choices"][0];
             update(&mut r.stop_reason, &first["finish_reason"]);
+            visible(
+                r,
+                first["message"]["content"].as_str().unwrap_or_default(),
+                None,
+            );
+            tools(r, &first["message"]);
             if let Some(text) = nonempty(&first["message"]["reasoning_content"]) {
                 r.thinking_blocks += 1;
                 r.thinking_chars += chars(text);
@@ -248,11 +328,18 @@ pub fn json_body(r: &mut Audit, d: &Value) {
     }
 }
 
+fn tools(r: &mut Audit, obj: &Value) {
+    for call in obj["tool_calls"].as_array().into_iter().flatten() {
+        r.tool_argument_bytes += call["function"]["arguments"].as_str().map_or(0, str::len);
+    }
+}
+
 fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
     update(&mut r.returned_model, &d["model"]);
     if r.response_id.as_deref().is_none_or(str::is_empty) {
         update(&mut r.response_id, &d["id"]);
     }
+    error(r, d);
     let kind = d["type"].as_str().unwrap_or_default();
     let delta = &d["delta"];
     match r.protocol {
@@ -263,7 +350,14 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
                 update(&mut r.response_id, &msg["id"]);
                 usage(r, &msg["usage"]);
             }
-            "content_block_start" => block(r, &d["content_block"]),
+            "content_block_start" => {
+                let b = &d["content_block"];
+                block(r, b);
+                if let Some(s) = nonempty(&b["text"]) {
+                    r.ttft_visible_ms.get_or_insert(ms.round() as u64);
+                    t.delta(ms, s);
+                }
+            }
             "content_block_delta" => match delta["type"].as_str() {
                 Some("thinking_delta") => {
                     if let Some(s) = delta["thinking"].as_str() {
@@ -271,16 +365,16 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
                         t.delta(ms, s);
                     }
                 }
-                Some("signature_delta") => {
-                    r.has_thinking_signature |= nonempty(&delta["signature"]).is_some()
-                }
+                Some("signature_delta") => signature(r, "claude", &delta["signature"]),
                 Some("text_delta") => {
                     if let Some(s) = delta["text"].as_str() {
+                        visible(r, s, Some(ms));
                         t.delta(ms, s);
                     }
                 }
                 Some("input_json_delta") => {
                     if let Some(s) = delta["partial_json"].as_str() {
+                        r.tool_argument_bytes += s.len();
                         t.delta(ms, s);
                     }
                 }
@@ -289,14 +383,6 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
             "message_delta" => {
                 update(&mut r.stop_reason, &delta["stop_reason"]);
                 usage(r, &d["usage"]);
-            }
-            "error" => {
-                r.error_message = Some(
-                    d["error"]["message"]
-                        .as_str()
-                        .unwrap_or("anthropic_stream_error")
-                        .to_owned(),
-                )
             }
             _ => {}
         },
@@ -314,8 +400,10 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
                     if kind == "response.output_item.added" {
                         r.thinking_blocks += 1;
                     }
-                    if nonempty(&d["item"]["encrypted_content"]).is_some() {
-                        r.has_thinking_signature = true;
+                    if kind == "response.output_item.done"
+                        && nonempty(&d["item"]["encrypted_content"]).is_some()
+                    {
+                        signature(r, "openai_encrypted", &d["item"]["encrypted_content"]);
                         r.thinking_blocks = r.thinking_blocks.max(1);
                     }
                 }
@@ -324,16 +412,24 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
                     r.thinking_chars += chars(text);
                     t.delta(ms, text);
                 }
-                "response.output_text.delta"
-                | "response.function_call_arguments.delta"
-                | "response.custom_tool_call_input.delta" => t.delta(ms, text),
-                "error" | "response.failed" => {
-                    let err = if d["error"].is_object() {
-                        &d["error"]
-                    } else {
-                        &resp["error"]
-                    };
-                    r.error_message = Some(err["message"].as_str().unwrap_or(kind).to_owned());
+                "response.output_text.delta" => {
+                    visible(r, text, Some(ms));
+                    t.delta(ms, text);
+                }
+                "response.function_call_arguments.delta"
+                | "response.custom_tool_call_input.delta" => {
+                    r.tool_argument_bytes += text.len();
+                    t.delta(ms, text);
+                }
+                "response.failed" => {
+                    if !resp["error"].is_null() {
+                        error(r, resp);
+                    }
+                }
+                "response.completed" if r.signature_kind.is_none() => {
+                    for item in resp["output"].as_array().into_iter().flatten() {
+                        signature(r, "openai_encrypted", &item["encrypted_content"]);
+                    }
                 }
                 _ => {}
             }
@@ -347,7 +443,13 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
                 r.thinking_chars += chars(s);
                 t.delta(ms, s);
             }
+            let prior = r.tool_argument_bytes;
+            tools(r, delta);
+            if r.tool_argument_bytes > prior {
+                t.first.get_or_insert(ms);
+            }
             if let Some(s) = nonempty(&delta["content"]) {
+                visible(r, s, Some(ms));
                 t.delta(ms, s);
             }
             update(&mut r.stop_reason, &first["finish_reason"]);
@@ -357,17 +459,81 @@ fn event(r: &mut Audit, t: &mut Timing, d: &Value, ms: f64) {
     }
 }
 
-// Keep bytes through the next blank line, including partial UTF-8 and split CRLFs.
 #[derive(Default)]
 pub struct Sse {
     line: Vec<u8>,
     data: Vec<u8>,
+    event_len: usize,
     pub timing: Timing,
+    last: Option<f64>,
+    intervals: Vec<f64>,
+    sizes: Vec<f64>,
+    events: usize,
+    burst: usize,
+    empty: usize,
+    deltas: usize,
+    pub terminal: bool,
+}
+
+fn percentile(v: &[f64], pct: usize) -> Option<f64> {
+    (!v.is_empty()).then(|| v[(v.len() * pct).div_ceil(100) - 1])
 }
 
 impl Sse {
+    fn dispatch(&mut self, r: &mut Audit, ms: f64) {
+        if self.data == b"[DONE]\n" {
+            self.terminal = true;
+            return;
+        }
+        let Ok(d) = serde_json::from_slice::<Value>(&self.data) else {
+            return;
+        };
+        // Fixed circular samples bound memory even on indefinitely long streams.
+        let i = self.events % 1024;
+        if let Some(last) = self.last {
+            let dt = ms - last;
+            self.burst += usize::from(dt < 5.);
+            if self.intervals.len() < 1024 {
+                self.intervals.push(dt);
+            } else {
+                self.intervals[i] = dt;
+            }
+        }
+        self.last = Some(ms);
+        let size = self.event_len as f64;
+        if self.sizes.len() < 1024 {
+            self.sizes.push(size);
+        } else {
+            self.sizes[i] = size;
+        }
+        self.events += 1;
+        let before = (self.timing.count, r.tool_argument_bytes, r.signature_length);
+        event(r, &mut self.timing, &d, ms);
+        if d.get("delta").is_some()
+            || d["choices"][0].get("delta").is_some()
+            || d.get("candidates").is_some()
+        {
+            self.deltas += 1;
+            self.empty += usize::from(
+                before == (self.timing.count, r.tool_argument_bytes, r.signature_length),
+            );
+        }
+        self.terminal |= matches!(
+            d["type"].as_str(),
+            Some("message_stop" | "response.completed")
+        ) || matches!(r.protocol, Protocol::Gemini | Protocol::Chat)
+            && r.stop_reason.is_some();
+    }
     pub fn feed(&mut self, r: &mut Audit, chunk: &[u8], ms: f64) {
+        if r.parse_capped {
+            return;
+        }
         for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.event_len += part.len();
+            if self.line.len() + part.len() > 65536 || self.event_len > 131072 {
+                r.parse_capped = true;
+                return;
+            }
             self.line.extend_from_slice(part);
             if !self.line.ends_with(b"\n") {
                 continue;
@@ -376,10 +542,11 @@ impl Sse {
             if self.line.ends_with(b"\r") {
                 self.line.pop();
             }
-            if self.line.is_empty() && !self.data.is_empty() {
-                if let Ok(d) = serde_json::from_slice::<Value>(&self.data) {
-                    event(r, &mut self.timing, &d, ms);
+            if self.line.is_empty() {
+                if !self.data.is_empty() {
+                    self.dispatch(r, ms);
                 }
+                self.event_len = 0;
                 self.data.clear();
             } else if let Some(data) = self.line.strip_prefix(b"data:") {
                 self.data
@@ -389,9 +556,20 @@ impl Sse {
             self.line.clear();
         }
     }
-
     pub fn finish(&mut self, r: &mut Audit, duration: Duration) {
-        self.feed(r, b"\n\n", duration.as_secs_f64() * 1000.0);
+        self.feed(r, b"\n\n", duration.as_secs_f64() * 1000.);
         self.timing.finish(r, duration);
+        self.intervals.sort_unstable_by(f64::total_cmp);
+        self.sizes.sort_unstable_by(f64::total_cmp);
+        r.inter_event_ms_p50 = percentile(&self.intervals, 50);
+        r.inter_event_ms_p95 = percentile(&self.intervals, 95);
+        r.chunk_bytes_p50 = percentile(&self.sizes, 50);
+        r.chunk_bytes_p95 = percentile(&self.sizes, 95);
+        if self.events > 1 {
+            r.burst_ratio = Some(self.burst as f64 / (self.events - 1) as f64);
+        }
+        if self.deltas > 0 {
+            r.empty_delta_ratio = Some(self.empty as f64 / self.deltas as f64);
+        }
     }
 }

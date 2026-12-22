@@ -1,6 +1,6 @@
 use crate::{
     config::{self, ALERTS, COOLDOWN, RUNS, VERIFY},
-    detector::normalize,
+    identity::{self, normalize},
     types::{Candidate, Provider, ServerConfig, VerifyRecord, fixed},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -29,33 +29,6 @@ fn bun(cfg: &ServerConfig) -> Result<Command> {
     })
 }
 
-fn expected(provider: Provider, model: &str, winner: &str) -> bool {
-    let req = normalize(model);
-    let win = normalize(winner);
-    if req.is_empty() || win.is_empty() {
-        return true;
-    }
-    match provider {
-        Provider::CcAws => {
-            if req == "aws-quick/smart" || req.contains("opus") {
-                win.contains("opus") || win.contains("fable")
-            } else if req == "aws-quick/balanced" || req.contains("sonnet") {
-                win.contains("sonnet")
-            } else if req == "aws-quick/fast" || req.contains("haiku") {
-                win.contains("haiku")
-            } else if req == "aws-quick/advanced" || req.contains("fable") {
-                win.contains("fable") || win.contains("opus")
-            } else {
-                true
-            }
-        }
-        Provider::GrokRelay => win.starts_with("grok-"),
-        _ if req.starts_with("gpt-6") => win.starts_with("gpt-6"),
-        _ if req.starts_with("gpt-5") => win.starts_with("gpt-5") || win.starts_with("gpt-6"),
-        _ => win.contains(&req) || req.contains(&win),
-    }
-}
-
 fn tokenizer(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let mut out = json!({"matchesModel":null});
@@ -75,7 +48,7 @@ fn tokenizer(raw: &Value) -> Option<Value> {
     Some(out)
 }
 
-fn summarize(r: &mut VerifyRecord, parsed: &Value, stderr: &str) {
+fn summarize(aliases: &crate::types::Aliases, r: &mut VerifyRecord, parsed: &Value, stderr: &str) {
     let round = &parsed["rounds"][0];
     let analysis = if parsed["analysis"].is_null() {
         &round["analysis"]
@@ -138,28 +111,27 @@ fn summarize(r: &mut VerifyRecord, parsed: &Value, stderr: &str) {
         return;
     };
     let model = &r.requested_model;
-    let matched = expected(r.provider, model, winner);
-    r.suspected_swap = !matched && r.confidence.is_none_or(|c| c >= 0.6);
-    let confidence = r.confidence.map_or_else(
-        || "无置信度(count<3)".to_owned(),
-        |c| format!("{:.1}%", fixed(c * 100.0, 1)),
+    let identity = identity::resolve(model, winner, aliases);
+    let mismatch = r
+        .tokenizer_verdict
+        .as_ref()
+        .is_some_and(|v| v["matchesModel"] == false);
+    if r.exit_code == 0
+        && r.confidence.is_some_and(|c| (0.6..=1.0).contains(&c))
+        && identity != identity::IdentityVerdict::Unknown
+    {
+        r.suspected_swap = identity.mismatch() || mismatch;
+        r.verdict = if r.suspected_swap {
+            "SuspectedSwap"
+        } else {
+            "Consistent"
+        }
+        .into();
+    }
+    r.verdict_note = format!(
+        "{} req={model} winner={winner} identity={identity:?} tokenizerMismatch={mismatch}",
+        r.verdict
     );
-    let declared = if r.response_models.is_empty() {
-        "未知".to_owned()
-    } else {
-        r.response_models.join(", ")
-    };
-    r.verdict_note = if r.suspected_swap {
-        format!(
-            "疑似偷换/降级! 请求 {model}，行为指纹最接近 {winner} ({confidence})，接口声明模型: {declared}"
-        )
-    } else if !matched {
-        format!(
-            "边界样本: 请求 {model}，Top1={winner} 但置信度偏低 ({confidence})，建议加测 --count 3"
-        )
-    } else {
-        format!("指纹一致: 请求 {model}，Top1={winner} ({confidence})，接口声明模型: {declared}")
-    };
 }
 
 pub async fn verify(
@@ -169,12 +141,20 @@ pub async fn verify(
     count: u8,
     tokenizer: bool,
     trigger: &str,
+    channel: Option<&crate::types::ChannelConfig>,
 ) -> Result<VerifyRecord> {
     let dir = &cfg.lm_detector_dir;
     let script = entry(dir)
         .with_context(|| format!("未找到 lm-detector / lmfpd 入口: {}", dir.display()))?
         .canonicalize()?;
-    let key = config::api_key()?;
+    let key = match channel {
+        Some(c) => std::env::var(
+            c.api_key_env
+                .as_ref()
+                .context("channel requires apiKeyEnv for direct verification")?,
+        )?,
+        None => config::api_key()?,
+    };
     ensure!(!key.is_empty(), "未设置 MODEL_AUDIT_API_KEY（请检查 .env）");
     let model = model.filter(|m| !m.is_empty());
     let relay_model = |configured: &str, fallback: &str| {
@@ -225,7 +205,12 @@ pub async fn verify(
         .env("API_KEY", &key)
         .env(
             "BASE_URL",
-            format!("{}{suffix}", cfg.upstream.trim_end_matches('/')),
+            format!(
+                "{}{suffix}",
+                channel
+                    .map_or(&cfg.upstream, |c| &c.upstream)
+                    .trim_end_matches('/')
+            ),
         )
         .env("MODEL", &requested_model)
         .env("FPD_NO_UPDATE_CHECK", "1")
@@ -264,11 +249,21 @@ pub async fn verify(
         top_candidates: vec![],
         tokenizer_verdict: None,
         suspected_swap: false,
+        verdict: "Inconclusive".into(),
+        channel_slug: channel.map(|c| c.slug.clone()),
         verdict_note: String::new(),
         raw_output_file: Some(path.clone()),
         error: None,
     };
-    summarize(&mut record, &raw, &stderr);
+    summarize(
+        channel
+            .map(|c| &c.allowed_aliases)
+            .unwrap_or(&Default::default()),
+        &mut record,
+        &raw,
+        &stderr,
+    );
+    crate::storage::verification(cfg, &record)?;
     let _lock = config::lock()?;
     fs::create_dir_all(RUNS)?;
     config::write(&path, &raw)?;
@@ -303,7 +298,17 @@ pub fn background(cfg: ServerConfig, provider: Provider, model: Option<String>) 
     cooldowns.insert(provider, now);
     config::write(COOLDOWN, &cooldowns)?;
     tokio::spawn(async move {
-        if let Err(e) = verify(&cfg, provider, model.as_deref(), 3, false, "auto-anomaly").await {
+        if let Err(e) = verify(
+            &cfg,
+            provider,
+            model.as_deref(),
+            3,
+            true,
+            "auto-anomaly",
+            None,
+        )
+        .await
+        {
             eprintln!("auto-verify {provider}: {e:#}");
         }
     });

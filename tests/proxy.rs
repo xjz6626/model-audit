@@ -264,6 +264,13 @@ echo '{"analysis":{"prediction":"claude-opus-4"}}'
         tasks.spawn(async move { request.send().await.unwrap().bytes().await.unwrap() });
     }
     tasks.join_all().await;
+    client
+        .get(format!("{url}/_audit/stats"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let cooldown: Value =
         serde_json::from_slice(&fs::read(data.join("verify-cooldown.json")).unwrap()).unwrap();
     assert!(cooldown["cc-aws"].is_i64());

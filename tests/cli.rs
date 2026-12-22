@@ -188,3 +188,62 @@ fn staged_update_keeps_current_install_on_failure() {
     run(cli(root).arg("update-fpd"));
     assert_eq!(fs::read_to_string(file).unwrap(), "updated\n");
 }
+
+#[test]
+fn migrate_repeat_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let legacy = root.join("v2");
+    fs::create_dir(&legacy).unwrap();
+    for file in ["audit", "alerts", "verify"] {
+        fs::write(
+            legacy.join(format!("{file}.jsonl")),
+            json!({"source":"proxy","ts":"2025-10-02T12:34:56Z","kind":file}).to_string(),
+        )
+        .unwrap();
+    }
+    for n in [3, 0] {
+        assert_eq!(
+            run(cli(root).args(["migrate", "--from-v2", "v2"])).trim(),
+            format!("Imported {n}")
+        );
+    }
+    let lines = run(cli(root).args(["export", "--format", "jsonl"]));
+    assert_eq!(lines.lines().count(), 3);
+    for line in lines.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["source"], "legacy");
+        assert_eq!(row["channelSlug"], Value::Null);
+    }
+    assert!(run(cli(root).arg("doctor")).contains("SQLite ok"));
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_confidence_and_tokenizer_disagreement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    for (analysis, expected) in [
+        (json!({"prediction":"gpt-6-luna"}), "Inconclusive"),
+        (
+            json!({"prediction":"gpt-6.3-astra","probability":0.91}),
+            "SuspectedSwap",
+        ),
+    ] {
+        let output = json!({"analysis":analysis,"tokenizer":{"verdict":{"match":false}}});
+        fs::write(
+            root.join("fixture"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--tokenizer*) echo '{output}';; *) exit 1;; esac\n"
+            ),
+        )
+        .unwrap();
+        run(cli(root)
+            .args(["verify", "codex", "--tokenizer"])
+            .env("MODEL_AUDIT_API_KEY", "local-fixture"));
+        let v = rows(&root.join("data/verify.jsonl")).pop().unwrap();
+        assert_eq!(v["verdict"], expected);
+        assert_eq!(v["suspectedSwap"], expected == "SuspectedSwap");
+    }
+}

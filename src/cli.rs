@@ -1,15 +1,12 @@
 use crate::{
-    config::{self, ALERTS, AUDIT, BASELINES, VERIFY},
-    detector::{median, median_ttft},
-    proxy,
-    types::{Audit, Baselines, Provider, ServerConfig, VerifyRecord, fixed},
-    verify_fpd,
+    config, notify, proxy, storage,
+    types::{Provider, VerifyRecord, fixed},
+    verify_fpd, web,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::Value;
-use std::{fmt::Display, time::Duration};
-
+use serde_json::json;
+use std::{fmt::Display, path::PathBuf};
 #[derive(Parser)]
 #[command(version, about = "Streaming model audit proxy. Defaults to serve.")]
 struct Cli {
@@ -21,6 +18,27 @@ struct Cli {
 enum Command {
     /// Start the HTTP proxy
     Serve,
+    Doctor,
+    Channels {
+        #[command(subcommand)]
+        command: Channels,
+    },
+    Baseline {
+        #[command(subcommand)]
+        command: Baseline,
+    },
+    Notify {
+        #[command(subcommand)]
+        command: Notify,
+    },
+    Migrate {
+        #[arg(long)]
+        from_v2: PathBuf,
+    },
+    Export {
+        #[arg(long,default_value="jsonl",value_parser=["jsonl"])]
+        format: String,
+    },
     /// Print health, baselines, recent audits, alerts and verifications
     #[command(visible_alias = "status")]
     Report {
@@ -33,6 +51,8 @@ enum Command {
         target: Target,
         #[arg(long, short)]
         model: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=3))]
         count: u8,
         #[arg(long)]
@@ -43,7 +63,9 @@ enum Command {
     /// Install lmfpd@latest into the configured dedicated directory
     UpdateFpd,
     /// Remove expired logs and raw verification reports
-    Prune { days: Option<u32> },
+    Prune {
+        days: Option<u32>,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -61,143 +83,28 @@ fn show(v: Option<impl Display>) -> String {
     v.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
-async fn health(url: &str) -> Result<Value> {
-    Ok(reqwest::Client::new()
-        .get(format!("{url}/_audit/health"))
-        .timeout(Duration::from_millis(1500))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+#[derive(Subcommand)]
+enum Channels {
+    List,
 }
-
-async fn report(cfg: &ServerConfig, limit: usize) -> Result<()> {
-    let host = if cfg.listen_host.contains(':') {
-        format!("[{}]", cfg.listen_host)
-    } else {
-        cfg.listen_host.clone()
-    };
-    let url = format!("http://{host}:{}", cfg.listen_port);
-    let status = match health(&url).await {
-        Ok(v) if v["ok"] == true => format!("ONLINE pid={} up={}s", v["pid"], v["uptimeSec"]),
-        _ => "OFFLINE".to_owned(),
-    };
-    println!("=== Model-Audit (us-vps) 状态总览 ===");
-    println!("Proxy: {url} -> {} [{status}]", cfg.upstream);
-    let baselines: Baselines = config::read(BASELINES)?;
-    println!("\n=== 侧信道基线 ({}) ===", baselines.models.len());
-    if baselines.models.is_empty() {
-        println!("  暂无基线样本（正常对话 5 轮以上自动成形）");
-    }
-    for b in baselines.models.values() {
-        let rate = (b.total_tracked_turns > 0).then(|| {
-            format!(
-                "{}%",
-                (b.thinking_turns as f64 / b.total_tracked_turns as f64 * 100.0).round()
-            )
-        });
-        let ret = b
-            .returned_model_counts
-            .iter()
-            .map(|(m, c)| format!("{m}({c})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tps = median(&b.tps_samples).map(|v| format!("{:.1}", fixed(v, 1)));
-        let ttft = median_ttft(b)
-            .filter(|&v| v != 0.0)
-            .map(|v| format!("{}ms", v.round()));
-        println!(
-            "  {} | {} | n={} | medTPS={} | medTTFT={} | think={} | returned=[{}]",
-            b.provider,
-            b.requested_model,
-            b.sample_count,
-            show(tps),
-            show(ttft),
-            show(rate),
-            if ret.is_empty() { "-" } else { &ret }
-        );
-    }
-    let audits = config::tail::<Audit>(AUDIT, limit)?;
-    println!("\n=== 最近代理审计记录 ({}，北京时间) ===", audits.len());
-    for r in audits {
-        let tag = if r.alerts.is_empty() {
-            String::new()
-        } else {
-            let kinds = r
-                .alerts
-                .iter()
-                .map(|a| {
-                    serde_json::to_value(a.kind)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect::<Vec<_>>();
-            format!(" [ALERT: {}]", kinds.join(","))
-        };
-        println!(
-            "  {} | {} | req={} -> ret={} | HTTP {} | TTFT={}ms | TPS={} | out={} | reas={}/thk={}c{tag}",
-            config::bjt(&r.ts).chars().skip(5).collect::<String>(),
-            r.provider,
-            show(r.requested_model),
-            show(r.returned_model),
-            r.status,
-            show(r.ttft_ms),
-            show(r.tps),
-            show(r.output_tokens),
-            show(r.reasoning_tokens),
-            r.thinking_chars
-        );
-    }
-    let alerts = config::tail::<Value>(ALERTS, 10)?;
-    println!("\n=== 最近告警 ({}，北京时间) ===", alerts.len());
-    if alerts.is_empty() {
-        println!("  无异常告警");
-    }
-    for a in alerts {
-        let field = |name: &str| a[name].as_str().unwrap_or("-");
-        println!(
-            "  {} | [{}] {} {} | {}",
-            config::bjt(field("ts")),
-            field("severity").to_uppercase(),
-            field("provider"),
-            field("type"),
-            field("message")
-        );
-    }
-    let verifies = config::tail::<VerifyRecord>(VERIFY, 5)?;
-    println!(
-        "\n=== 最近 lm-detector 指纹核验 ({}，北京时间) ===",
-        verifies.len()
-    );
-    if verifies.is_empty() {
-        println!("  暂无核验记录（可运行 verify cc / verify codex / verify grok）");
-    }
-    for v in verifies {
-        let top = v
-            .top_candidates
-            .iter()
-            .take(3)
-            .map(|c| format!("{}:{}", c.model, c.score))
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!(
-            "  {} | {} ({}) | req={} | {} | Top=[{top}] | {}",
-            config::bjt(&v.ts),
-            v.provider,
-            v.trigger,
-            v.requested_model,
-            if v.suspected_swap {
-                "SUSPECT_SWAP"
-            } else {
-                "OK"
-            },
-            v.verdict_note
-        );
-    }
-    Ok(())
+#[derive(Subcommand)]
+enum Notify {
+    Test,
+}
+#[derive(Subcommand)]
+enum Baseline {
+    Freeze {
+        #[arg(long)]
+        bucket: String,
+    },
+    List,
+    Diff {
+        id: i64,
+        other: Option<i64>,
+    },
+    Activate {
+        id: i64,
+    },
 }
 
 fn print_verify(r: VerifyRecord) {
@@ -242,11 +149,68 @@ fn print_verify(r: VerifyRecord) {
 pub async fn run() -> Result<()> {
     let cmd = Cli::parse().command.unwrap_or(Command::Serve);
     let cfg = config::load()?;
+    let mut db = storage::open()?;
+    storage::init(&mut db, &cfg)?;
     match cmd {
-        Command::Serve => proxy::serve(cfg).await?,
-        Command::Report { limit } => report(&cfg, limit).await?,
+        Command::Serve => {
+            drop(db);
+            proxy::serve(cfg).await?;
+        }
+        Command::Report { limit } => {
+            let mut reports = storage::values(
+                &db,
+                "SELECT payload FROM probe_runs ORDER BY id DESC LIMIT 5",
+                [],
+            )?;
+            for v in &mut reports {
+                if v["suspectedSwap"] == true {
+                    v["status"] = json!("SUSPECT_SWAP");
+                }
+            }
+            let report = json!({
+                "channels":web::channels(&db,&cfg)?,
+                "metrics":web::metrics(&db,None)?,
+                "baselines":storage::baselines(&db)?,
+                "incidents":web::incidents(&db)?,
+                "audits":storage::values(&db,"SELECT payload FROM audits ORDER BY id DESC LIMIT ?",[limit.min(1000)])?,
+                "verify":reports
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Doctor => {
+            let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            anyhow::ensure!(check == "ok", "SQLite: {check}");
+            println!(
+                "SQLite {check} | {} channels | admin={} | Telegram={}",
+                cfg.channels.len(),
+                cfg.admin.enabled,
+                cfg.notifications.telegram.enabled
+            );
+        }
+        Command::Channels { .. } => println!(
+            "{}",
+            serde_json::to_string_pretty(&web::channels(&db, &cfg)?)?
+        ),
+        Command::Notify { .. } => {
+            notify::test(&cfg.notifications).await?;
+            println!("Telegram delivered");
+        }
+        Command::Baseline { command } => {
+            let value = match command {
+                Baseline::Freeze { bucket } => storage::freeze(&mut db, &bucket)?,
+                Baseline::List => storage::baselines(&db)?,
+                Baseline::Diff { id, other } => storage::diff(&db, id, other)?,
+                Baseline::Activate { id } => storage::activate(&mut db, id)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::Migrate { from_v2 } => {
+            println!("Imported {}", storage::migrate(&mut db, &from_v2)?)
+        }
+        Command::Export { .. } => storage::export(&db, std::io::stdout().lock())?,
         Command::Verify {
             target,
+            channel,
             model,
             count,
             tokenizer,
@@ -260,7 +224,7 @@ pub async fn run() -> Result<()> {
             };
             for &provider in providers {
                 println!(
-                    "正在 us-vps 上调用 lm-detector 核验 {provider} (count={count}, tokenizer={tokenizer})..."
+                    "正在调用 lm-detector 核验 {provider} (count={count}, tokenizer={tokenizer})..."
                 );
                 print_verify(
                     verify_fpd::verify(
@@ -270,6 +234,15 @@ pub async fn run() -> Result<()> {
                         count,
                         tokenizer,
                         &trigger,
+                        channel
+                            .as_ref()
+                            .map(|s| {
+                                cfg.channels
+                                    .iter()
+                                    .find(|c| c.slug == *s)
+                                    .context("unknown channel")
+                            })
+                            .transpose()?,
                     )
                     .await?,
                 );
@@ -277,7 +250,9 @@ pub async fn run() -> Result<()> {
         }
         Command::UpdateFpd => verify_fpd::update(&cfg).await?,
         Command::Prune { days } => {
-            let stats = config::prune(days.unwrap_or(cfg.retention_days))?;
+            let days = days.unwrap_or(cfg.retention_days);
+            let mut stats = config::prune(days)?;
+            stats["sqliteRemoved"] = json!(storage::prune(&mut db, days, cfg.max_disk_bytes)?);
             println!(
                 "日志清理完成（保留 {} 天）: {stats}",
                 stats["retentionDays"]

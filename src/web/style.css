@@ -1,0 +1,33 @@
+:root{--bg:#10161c;--surface:#18212a;--line:#2b3843;--ink:#ebf1f6;--muted:#a4b4c3;--accent:#62dfc0;--warn:#ffac8d}
+@media(prefers-color-scheme:light){:root{--bg:#f4f7f9;--surface:white;--line:#dce4e8;--ink:#172b38;--muted:#526775;--accent:#007760;--warn:#b34519}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.wrap{width:min(1140px,92%);margin:auto}
+header,section,article,form{background:var(--surface);border:1px solid var(--line)}
+header{border-width:0 0 1px}
+.bar,nav{display:flex;align-items:center;gap:12px}
+header .bar{padding:20px 0;font-size:19px}
+small,#sync,th,p,article{color:var(--muted);font-size:14px}
+#sync{margin-left:auto}
+nav{overflow:auto;gap:24px}
+a{color:var(--muted);border-bottom:3px solid transparent;text-decoration:none;padding:10px 0;white-space:nowrap}
+a[aria-current],a:hover{color:var(--accent);border-color:currentColor}
+h1{font-size:27px;letter-spacing:-.7px;margin:26px 0 15px;flex:1}
+h2{font-size:16px;margin:0;padding:18px 20px}
+section,article,form{border-radius:12px;margin-bottom:20px;overflow:auto}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+article,form{padding:18px}
+article b{display:block;color:var(--ink);font-size:30px;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:left}
+th,td{padding:13px 20px;white-space:nowrap;border-top:1px solid var(--line)}
+th{font-weight:500;background:var(--bg)}
+tr:hover td{background:var(--bg)}
+button,select,input{font:inherit;font-size:14px;background:var(--surface);border:1px solid var(--line);border-radius:7px;color:var(--ink);padding:7px 12px}
+button,select{cursor:pointer}
+button:hover,button:focus{color:var(--accent);border-color:currentColor}
+p{margin:0;padding:0 20px 20px}
+#error{color:var(--warn)}
+#error:empty{display:none}
+.chart{width:100%;height:auto;display:block;color:var(--accent);min-width:540px}
+text{fill:var(--muted);font-size:13px}
+@media(max-width:680px){.cards{grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:15px}article{margin:0;padding:12px}.bar{gap:7px}header .bar{font-size:16px}#sync{font-size:11px}small{display:none}td,th{padding:10px}nav{gap:18px}select{max-width:50%}}
