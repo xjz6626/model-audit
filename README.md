@@ -1,23 +1,61 @@
 # Model Audit
 
-基于 Bun 的 HTTP 反向代理。客户端把 API 地址指向代理，代理将路径、查询参数和客户端鉴权头转发给 `upstream`，从 JSON 响应或 SSE 事件中提取模型名、用量、首字延迟（TTFT）、输出速度（TPS）和推理信号。告警只记录异常，不拦截响应。
+`model-audit` 是 Rust 单文件 HTTP 反向代理。默认链路为 `客户端 → 127.0.0.1:3426 → http://127.0.0.1:3000`。代理转发请求方法、路径、查询参数、客户端鉴权头和正文，记录模型、用量、时延及推理信号。告警不拦截响应。被动审计和报告只需要编译后的可执行文件。
 
-代理审计 Anthropic Messages（排除 `count_tokens`）、OpenAI Responses 和 Chat Completions。其他 HTTP 路径直接转发，WebSocket 升级请求返回 426。
+## 构建与运行
 
-## 启动
-
-安装 [Bun](https://bun.sh/)，在项目根目录执行。代理本身无需安装 npm 依赖。
+在构建机安装 Rust stable 和 C 编译工具链。小内存 VPS 可直接部署构建产物。
 
 ```sh
-mkdir -p data
-cp config.example.json data/config.json
-install -m 600 .env.example .env
-bun run start
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release --locked
+./target/release/model-audit serve
 ```
 
-默认链路为 `客户端 → 127.0.0.1:3426 → http://127.0.0.1:3000`。在 `data/config.json` 中修改监听地址和上游，重启代理生效。配置文件不存在时，程序按 `src/config.ts` 的 `DEFAULT_CONFIG` 创建。字段定义见 `src/types.ts` 的 `ServerConfig`。
+省略子命令也会启动代理。所有命令均以**当前工作目录**为根目录。已有部署保留原来的 `data/` 和 `.env`，在同一目录运行新二进制即可读取原有数据。缺少 `data/config.json` 时，程序从编译时嵌入的 [config.example.json](config.example.json) 创建配置。允许只覆盖部分字段，包括 `defaults` 和 `anomaly` 下的单个字段。修改监听地址、上游或保留期后重启服务。
 
-`.env` 中的 `MODEL_AUDIT_API_KEY` 仅供指纹核验使用，普通代理请求使用客户端自己的凭据。只做被动审计时，留空该值并将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
+### 指定目标和交叉编译
+
+在目标平台原生构建时使用上面的 Cargo 命令。GNU 目标依赖部署机器的 glibc 版本。跨平台部署可在安装了 Docker 或 Podman 的构建机上用 [cross](https://github.com/cross-rs/cross) 构建 Linux musl 版本。按 VPS 的 `uname -m` 选择 `x86_64-unknown-linux-musl` 或 `aarch64-unknown-linux-musl`。
+
+```sh
+cargo install cross --locked
+TARGET=x86_64-unknown-linux-musl
+rustup target add "$TARGET"
+cross build --release --locked --target "$TARGET"
+file "target/$TARGET/release/model-audit"
+```
+
+将 `target/release/model-audit` 或 `target/$TARGET/release/model-audit`、`deploy/model-audit.service.example` 复制到 VPS 的临时部署目录。
+
+## 代理与数据
+
+Tokio 和 Axum 处理入站 HTTP，reqwest 和 rustls 复用上游连接。正文按块转发，JSON 解析使用有界通道，SSE 解析只保留尚未处理的事件。代理不等待整条 SSE 响应再转发。WebSocket 升级请求返回 426。
+
+| 协议 | 路径 | 审计信号 |
+| --- | --- | --- |
+| Anthropic | `/v1/messages`，排除 `count_tokens` | thinking、签名、缓存读写、工具调用增量 |
+| OpenAI Responses | `/v1/responses` | reasoning、加密内容标记、文本和工具增量 |
+| OpenAI Chat Completions | `/v1/chat/completions` | reasoning_content、消息增量、用量 |
+| Gemini | `/v1beta/*` | 路径中的模型、modelVersion、thought、thoughtSignature、usageMetadata |
+
+其他路径直接转发。Gemini 记录使用新增的 `protocol: "gemini"`，提供方通常为 `other`。逐事件统计 Gemini 流式请求时使用 `?alt=sse`。日志中的路径不含查询参数。审计仅保留响应头白名单、推理字符数和签名是否存在。
+
+| 相对路径 | 内容 |
+| --- | --- |
+| `data/config.json` | camelCase 配置，字段见 [ServerConfig](src/types.rs) |
+| `data/baselines.json` | 版本 1 的基线，按 `provider::model` 索引 |
+| `data/audit.jsonl`、`data/alerts.jsonl` | 每次审计和逐条告警 |
+| `data/verify.jsonl`、`data/fpd-runs/*.json` | 核验摘要和脱敏后的原始报告 |
+| `data/verify-cooldown.json` | 各提供方最近自动核验的 Unix 毫秒时间戳 |
+
+日志时间为 UTC，CLI 以北京时间显示。代理启动时及之后每 6 小时清理一次过期日志和原始报告，默认保留 7 天。无法解析日期的记录、基线和冷却时间保留。写入使用 `data/.lock` 协调进程，基线、冷却时间和清理后的日志通过同目录重命名替换。
+
+两个内部接口均无鉴权。保持回环监听或限制访问。
+
+- `GET /_audit/health` 返回进程 PID、运行秒数、上游地址和各提供方的计数。此接口不探测上游。
+- `GET /_audit/stats` 返回进程信息、计数、基线和最近 10 条告警。
 
 ## 检测规则
 
@@ -33,56 +71,41 @@ bun run start
 
 TPS 样本要求输出 ≥40 token、速度在 (0, 2000) token/s 内，流式请求还需至少 2 个增量事件。累计 5 个合格样本后比较，窗口最多 50 个样本。模型不匹配或速度过快的记录不纳入基线。
 
-## lmfpd 指纹核验
+Responses 仅在首个增量之后至少有 300 ms 且可见输出 ≥20 token 时，用可见输出计算隐藏推理场景的 TPS。未提供增量的普通 JSON 响应没有 TTFT。
 
-在独立目录安装 [lmfpd](https://github.com/Ikaleio/dubias)。以有权创建该目录的账户执行，已有安装可跳过。
-
-```sh
-mkdir -p /opt/lmfpd
-(cd /opt/lmfpd && bun add lmfpd@latest)
-```
-
-在项目根目录的 `.env` 填入上游密钥，或设置同名环境变量 `MODEL_AUDIT_API_KEY`。检查 `bunPath`、`lmDetectorDir` 和 `defaults` 中的模型名。程序在 `lmDetectorDir` 下依次查找 `bin/fpd.js`、`node_modules/lmfpd/bin/fpd.js`、`cli/fpd.ts`。
-
-核验子进程直接请求上游，消耗上游配额。只有模型不匹配和速度过快会触发自动核验。默认仅对 `freeProviders` 中的 `cc-aws` 启用，每个提供方冷却 30 分钟。请按实际计费情况调整该列表和 `anomaly` 下的两个自动核验开关。
-
-## CLI
+## CLI 和 lmfpd
 
 ```sh
-bun run report 15                       # 状态、基线、最近 15 条审计及近期告警和核验
-bun run src/cli.ts status               # report 的别名
-bun run verify cc --count 3 --tokenizer # Anthropic Messages，可选分词器核验
-bun run verify codex --model MODEL      # Responses，将 MODEL 换成上游模型名
-bun run verify grok                     # Chat Completions
-bun run verify all                      # 仅 cc 和 codex，Grok 需单独执行
-bun run src/cli.ts prune 7              # 清理超过 7 天的日志和核验报告
+./model-audit report 15
+./model-audit status                   # report 的别名
+./model-audit verify cc --count 3 --tokenizer
+./model-audit verify codex --model MODEL --trigger manual
+./model-audit verify grok -m MODEL
+./model-audit verify all               # 与原版一致，只执行 cc 和 codex
+./model-audit prune 7
+./model-audit update-fpd
 ```
 
-`bun run update-fpd` 会删除并重建整个 `lmDetectorDir`，安装 `lmfpd@latest`，随后删除 `/root/.bun/install/cache`。仅在专用目录中使用。
+`verify` 和 `update-fpd` 使用外部 [Bun](https://bun.sh/) 与 [lmfpd](https://github.com/Ikaleio/dubias)。检查 `bunPath`、`lmDetectorDir` 和 `defaults`。先在专用目录安装 lmfpd 或使用已有安装。程序依次查找 `bin/fpd.js`、`node_modules/lmfpd/bin/fpd.js`、`cli/fpd.ts`。更新命令在目标父目录内临时安装 `lmfpd@latest` 和生产依赖，成功后替换整个专用目录。执行账户需有父目录写权限。更新不会清空系统 Bun 缓存。
 
-运行数据位于 `data/`。审计、告警和核验分别写入 `audit.jsonl`、`alerts.jsonl`、`verify.jsonl`，原始核验报告位于 `fpd-runs/`。代理启动时及之后每 6 小时清理一次，默认保留 7 天。基线存于 `baselines.json`，不随日志清理。
+核验读取环境变量 `MODEL_AUDIT_API_KEY`，未设置或为空时读取工作目录的 `.env`。可用 `install -m 600 .env.example .env` 创建新文件，再填入密钥。核验直接请求上游并消耗配额。`--count` 范围为 1 到 3，默认 3。`--trigger` 可取 `manual` 或 `auto-anomaly`。
 
-## 内部接口
-
-两个接口均无鉴权，保持回环监听或限制访问。
-
-- `GET /_audit/health` 返回进程 PID、运行秒数、上游地址及各提供方的请求、审计、告警计数。此接口不探测上游。
-- `GET /_audit/stats` 返回进程信息、计数、基线和最近 10 条告警。
+只有模型不匹配或速度过快会触发后台核验。仅允许 `freeProviders` 中的提供方，默认仅 `cc-aws`，每个提供方冷却 30 分钟。兼容读取 `autoVerifyPaidOnAnomaly`，该字段不能开启付费提供方的自动核验。只做被动审计时，将 `anomaly.autoVerifyFreeOnAnomaly` 设为 `false`。
 
 ## systemd 部署
 
-将项目放在 `/opt/model-audit`，按上文准备配置和 `.env`。示例使用 `/usr/local/bin/bun`，如路径不同，同步修改服务文件和 `bunPath`。确保服务账户可读取项目和独立安装的 lmfpd。
+以下命令从 VPS 上的临时部署目录执行。首次部署创建服务账户，升级时沿用原账户和数据目录。
 
 ```sh
-cd /opt/model-audit
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin model-audit
-sudo chown -R model-audit:model-audit data
-sudo chown root:model-audit .env
-sudo chmod 640 .env
-sudo install -m 644 deploy/model-audit.service.example /etc/systemd/system/model-audit.service
+sudo install -d /opt/model-audit
+sudo install -d -o model-audit -g model-audit -m 700 /opt/model-audit/data
+sudo install -m 755 model-audit /opt/model-audit/model-audit
+sudo install -m 644 model-audit.service.example /etc/systemd/system/model-audit.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now model-audit.service
+sudo systemctl enable model-audit.service
+sudo systemctl restart model-audit.service
 curl -fsS http://127.0.0.1:3426/_audit/health
 ```
 
-服务设置 `MemoryHigh=300M` 和 `MemoryMax=450M`。修改 `.env` 后执行 `sudo systemctl restart model-audit.service`。
+服务工作目录为 `/opt/model-audit`。迁移已有文件时，确保服务账户可读写 `data/`。启用核验时还需确保服务账户能读取 `.env` 和 lmfpd 安装目录并执行 Bun。示例设置 `MemoryHigh=64M` 和 `MemoryMax=128M`，该限制也覆盖服务启动的核验子进程。

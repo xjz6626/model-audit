@@ -7,14 +7,14 @@ Type=simple
 User=model-audit
 Group=model-audit
 WorkingDirectory=/opt/model-audit
-EnvironmentFile=/opt/model-audit/.env
-ExecStart=/usr/local/bin/bun run /opt/model-audit/src/proxy.ts
+EnvironmentFile=-/opt/model-audit/.env
+ExecStart=/opt/model-audit/model-audit serve
 Restart=on-failure
 RestartSec=5s
 UMask=0077
 NoNewPrivileges=true
-MemoryHigh=300M
-MemoryMax=450M
+MemoryHigh=64M
+MemoryMax=128M
 
 [Install]
 WantedBy=multi-user.target
