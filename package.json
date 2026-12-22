@@ -1,0 +1,12 @@
+{
+  "name": "model-audit-vps",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/proxy.ts",
+    "report": "bun run src/cli.ts report",
+    "verify": "bun run src/cli.ts verify",
+    "update-fpd": "bun run src/cli.ts update-fpd"
+  }
+}

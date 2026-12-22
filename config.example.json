@@ -1,0 +1,28 @@
+{
+  "listenHost": "127.0.0.1",
+  "listenPort": 3426,
+  "upstream": "http://127.0.0.1:3000",
+  "bunPath": "/usr/local/bin/bun",
+  "lmDetectorDir": "/opt/lmfpd",
+  "retentionDays": 7,
+  "freeProviders": [
+    "cc-aws"
+  ],
+  "defaults": {
+    "ccModel": "claude-opus-5-5",
+    "codexModel": "gpt-6.3-astra",
+    "grokModel": "grok-4.6"
+  },
+  "anomaly": {
+    "warmupSamples": 5,
+    "maxWindowSamples": 50,
+    "tpsHighRatio": 1.85,
+    "tpsExtremeRatio": 2.4,
+    "tpsLowRatio": 0.4,
+    "minOutputTokensForTps": 40,
+    "minOutputTokensForReasoningCheck": 80,
+    "autoVerifyFreeOnAnomaly": true,
+    "autoVerifyPaidOnAnomaly": false,
+    "autoVerifyCooldownMinutes": 30
+  }
+}

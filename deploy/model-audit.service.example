@@ -1,0 +1,20 @@
+[Unit]
+Description=Model Audit HTTP proxy
+After=network.target
+
+[Service]
+Type=simple
+User=model-audit
+Group=model-audit
+WorkingDirectory=/opt/model-audit
+EnvironmentFile=/opt/model-audit/.env
+ExecStart=/usr/local/bin/bun run /opt/model-audit/src/proxy.ts
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=true
+MemoryHigh=300M
+MemoryMax=450M
+
+[Install]
+WantedBy=multi-user.target
