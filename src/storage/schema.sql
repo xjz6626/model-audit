@@ -2,6 +2,7 @@ CREATE TABLE IF NOT EXISTS channels(slug TEXT PRIMARY KEY, config TEXT NOT NULL)
 CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, channel_slug TEXT, model TEXT, bucket TEXT, status INTEGER, completed INTEGER, error_schema TEXT, payload TEXT NOT NULL, import_key TEXT UNIQUE);
 CREATE INDEX IF NOT EXISTS audit_tail ON audits(channel_slug,model,id);
 CREATE INDEX IF NOT EXISTS audit_date ON audits(ts);
+CREATE INDEX IF NOT EXISTS audit_response_layer ON audits(json_extract(payload,'$.responseId'),source,id);
 CREATE TABLE IF NOT EXISTS audit_features(audit_id INTEGER PRIMARY KEY REFERENCES audits ON DELETE CASCADE, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS golden_baselines(id INTEGER PRIMARY KEY,bucket TEXT NOT NULL,version INTEGER NOT NULL,ts TEXT NOT NULL,active INTEGER NOT NULL,payload TEXT NOT NULL,UNIQUE(bucket,version));
 CREATE UNIQUE INDEX IF NOT EXISTS golden_active ON golden_baselines(bucket) WHERE active=1;
@@ -12,11 +13,20 @@ CREATE TABLE IF NOT EXISTS artifacts(id INTEGER PRIMARY KEY,ts TEXT,path TEXT,ha
 CREATE TABLE IF NOT EXISTS evidence(id INTEGER PRIMARY KEY,ts TEXT,source TEXT,channel_slug TEXT,model TEXT,rule_id TEXT,payload TEXT, import_key TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS health_snapshots(id INTEGER PRIMARY KEY,audit_id INTEGER REFERENCES audits ON DELETE CASCADE,ts TEXT,channel_slug TEXT,model TEXT,payload TEXT);
 CREATE INDEX IF NOT EXISTS score_tail ON health_snapshots(channel_slug,id);
-CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, channel_slug TEXT,model TEXT,rule_id TEXT,state TEXT,severity TEXT,ts TEXT,updated_at TEXT,occurrences INTEGER,acked INTEGER DEFAULT 0,message TEXT);
+CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, channel_slug TEXT,model TEXT,rule_id TEXT,state TEXT,severity TEXT,ts TEXT,updated_at TEXT,occurrences INTEGER,acked INTEGER DEFAULT 0,message TEXT,clean_streak INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS incident_active ON incidents(ifnull(channel_slug,''),model,rule_id,state) WHERE state='open';
-CREATE TABLE IF NOT EXISTS notification_outbox(id INTEGER PRIMARY KEY, destination TEXT, dedup_key TEXT, created_at INTEGER, next_attempt INTEGER, attempts INTEGER DEFAULT 0, sent_at INTEGER,payload TEXT);
+CREATE TABLE IF NOT EXISTS incident_deliveries(
+    incident_id INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    delivered_at INTEGER NOT NULL,
+    PRIMARY KEY(incident_id,destination,recipient),
+    FOREIGN KEY(incident_id) REFERENCES incidents(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS notification_outbox(id INTEGER PRIMARY KEY, destination TEXT, recipient TEXT NOT NULL, dedup_key TEXT, created_at INTEGER, next_attempt INTEGER, attempts INTEGER DEFAULT 0, sent_at INTEGER,payload TEXT);
 CREATE INDEX IF NOT EXISTS delivery_due ON notification_outbox(sent_at,next_attempt);
 CREATE INDEX IF NOT EXISTS delivery_dedup ON notification_outbox(dedup_key,created_at);
+CREATE INDEX IF NOT EXISTS delivery_pending_incident ON notification_outbox(json_extract(payload,'$.incidentId')) WHERE sent_at IS NULL;
 CREATE TABLE IF NOT EXISTS channel_breakers(
     channel_slug TEXT PRIMARY KEY, new_api_channel_id INTEGER NOT NULL, base_url TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('Closed','Open','HalfOpen')),

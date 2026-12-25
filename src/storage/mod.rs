@@ -1,7 +1,7 @@
 mod writer;
 use crate::{
     config,
-    detector::{self, Live, Sample},
+    detector::{self, Live, Performance, Sample},
     health, identity, notify,
     types::*,
 };
@@ -26,9 +26,63 @@ fn connect(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
-    db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
-    let tx = db.transaction()?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;",
+    )?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let has_receipts = tx.table_exists(None, "incident_deliveries")?;
+    let upgrade_receipts =
+        has_receipts && !tx.column_exists(None, "incident_deliveries", "recipient")?;
+    if upgrade_receipts {
+        tx.execute(
+            "ALTER TABLE incident_deliveries RENAME TO legacy_deliveries",
+            [],
+        )?;
+    }
     tx.execute_batch(include_str!("schema.sql"))?;
+    let has_clean_streak = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('incidents') WHERE name='clean_streak')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !has_clean_streak {
+        tx.execute(
+            "ALTER TABLE incidents ADD COLUMN clean_streak INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let upgrade_outbox = !tx.column_exists(None, "notification_outbox", "recipient")?;
+    if upgrade_outbox {
+        tx.execute(
+            "ALTER TABLE notification_outbox ADD COLUMN recipient TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if upgrade_receipts || upgrade_outbox {
+        // Transport-only history has no recipient data. Bind it once at upgrade.
+        for dest in ["telegram", "webhook"] {
+            let recipient = notify::recipient(&cfg.notifications, dest)?;
+            if upgrade_outbox {
+                tx.execute(
+                    "UPDATE notification_outbox SET recipient=? WHERE destination=?",
+                    params![recipient, dest],
+                )?;
+            }
+            if upgrade_receipts {
+                tx.execute(
+                    "INSERT INTO incident_deliveries(incident_id,destination,recipient,delivered_at)
+                     SELECT incident_id,destination,?1,delivered_at FROM legacy_deliveries WHERE destination=?2",
+                    params![recipient,dest],
+                )?;
+            }
+        }
+    }
+    if upgrade_receipts {
+        tx.execute("DROP TABLE legacy_deliveries", [])?;
+    }
+    if !has_receipts {
+        migrate_alerts(&tx)?;
+    }
     tx.execute("DELETE FROM channels", [])?;
     for c in &cfg.channels {
         tx.execute(
@@ -39,6 +93,46 @@ pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+// Only backfill once. Replaying the outbox on restart could attach old
+// deliveries to a new incident using the same SQLite rowid.
+fn migrate_alerts(tx: &Connection) -> Result<()> {
+    // Quota labels and channel names can change. The original key used
+    // serde_json's quoted severity and timestamp, including the opening time.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS delivery_incident;
+         UPDATE notification_outbox AS o SET payload=json_set(o.payload,'$.incidentId',i.id)
+         FROM incidents AS i WHERE i.state='open' AND i.rule_id GLOB 'QUOTA_*'
+           AND json_extract(o.payload,'$.type')=i.rule_id
+           AND o.dedup_key=o.destination||':quota:'||i.id||':'||json_quote('high')||':'||json_quote(i.ts)||':1800';
+         UPDATE notification_outbox AS o SET payload=json_set(o.payload,'$.incidentId',i.id)
+         FROM incidents AS i WHERE i.state='open' AND i.rule_id NOT GLOB 'QUOTA_*'
+           AND json_extract(o.payload,'$.incidentId') IS NULL
+           AND json_extract(o.payload,'$.severity') IN ('medium','high','critical')
+           AND json_extract(o.payload,'$.channelSlug') IS i.channel_slug
+           AND json_extract(o.payload,'$.model')=i.model
+           AND json_extract(o.payload,'$.type')=i.rule_id
+           AND json_extract(o.payload,'$.ts')>=i.ts;
+         UPDATE notification_outbox SET payload=json_remove(payload,'$.incidentId')
+         WHERE json_extract(payload,'$.model')='breaker' AND json_extract(payload,'$.ts') IS NULL;
+         DELETE FROM notification_outbox WHERE sent_at IS NULL
+           AND json_extract(payload,'$.severity') IN ('medium','high','critical')
+           AND json_extract(payload,'$.ts') IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.state='open'
+             AND i.id=json_extract(notification_outbox.payload,'$.incidentId')
+             AND i.rule_id=json_extract(notification_outbox.payload,'$.type')
+             AND i.ts<=json_extract(notification_outbox.payload,'$.ts'));
+         INSERT INTO incident_deliveries(incident_id,destination,recipient,delivered_at)
+         SELECT i.id,o.destination,o.recipient,max(o.sent_at) FROM notification_outbox o
+         JOIN incidents i ON i.id=json_extract(o.payload,'$.incidentId')
+         WHERE i.state='open' AND o.sent_at IS NOT NULL
+           AND json_extract(o.payload,'$.severity') IN ('medium','high','critical')
+           AND json_extract(o.payload,'$.type')=i.rule_id
+           AND json_extract(o.payload,'$.ts')>=i.ts
+         GROUP BY i.id,o.destination,o.recipient;"
+    )?;
+    Ok(())
+}
+
 fn live(db: &Connection, key: &str) -> Result<Live> {
     let data: Option<String> = db
         .query_row(
@@ -187,7 +281,12 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         .iter()
         .find(|c| Some(&c.slug) == r.channel_slug.as_ref())
         .map(|c| &c.allowed_aliases);
-    r.alerts = detector::evaluate(
+    r.alerts.clear();
+    let passive = !matches!(r.source, AuditSource::Legacy | AuditSource::Probe);
+    if passive {
+        reliability(db, r, &model)?;
+    }
+    let (alerts, performance) = detector::evaluate(
         r,
         &features,
         &mut base,
@@ -195,24 +294,19 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         &cfg.anomaly,
         aliases.unwrap_or(&Aliases::default()),
     );
-    if !matches!(r.source, AuditSource::Legacy | AuditSource::Probe) {
-        reliability(db, r, &model)?;
-        if r.completed
-            && r.error_schema.is_none()
-            && !r.parse_capped
-            && (200..300).contains(&r.status)
-            && !model.is_empty()
-            && !r
-                .alerts
-                .iter()
-                .any(|a| a.hard() || a.kind == AlertType::Availability)
-            && !base.short.is_empty()
-        {
-            db.execute(
-                "INSERT OR REPLACE INTO live_baselines VALUES(?,?,?)",
-                params![key, r.ts, serde_json::to_string(&base)?],
-            )?;
-        }
+    r.alerts.extend(alerts);
+    if passive
+        && r.completed
+        && r.error_schema.is_none()
+        && !r.parse_capped
+        && (200..300).contains(&r.status)
+        && !model.is_empty()
+        && (!base.short.is_empty() || !performance.is_empty())
+    {
+        db.execute(
+            "INSERT OR REPLACE INTO live_baselines VALUES(?,?,?)",
+            params![key, r.ts, serde_json::to_string(&base)?],
+        )?;
     }
     let payload = config::redact(&serde_json::to_string(&r)?, "");
     db.execute("INSERT INTO audits(ts,source,channel_slug,model,bucket,status,completed,error_schema,payload) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -222,7 +316,7 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         "INSERT INTO audit_features VALUES(?,?)",
         params![id, serde_json::to_string(&features)?],
     )?;
-    incidents(db, cfg, r, &model, None)?;
+    incidents(db, cfg, r, &model, Observation::Passive(&performance))?;
     let score = snapshot(db, r, &model, Some(id))?;
     if !model.is_empty()
         && let Some(slug) = &r.channel_slug
@@ -296,40 +390,76 @@ fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<
     Ok(score["score"].as_u64().unwrap() as u8)
 }
 
-// Missing evidence cannot resolve an incident from a previous request.
-fn observed(rule: &str, r: &Audit) -> bool {
-    match rule {
-        "MODEL_MISMATCH" => r
-            .returned_model
-            .as_deref()
-            .is_some_and(|m| !m.is_empty() && m != "<synthetic>"),
-        "REASONING_DROPPED" | "REASONING_SHRINKING" => {
-            r.reasoning_tokens.is_some_and(|v| v > 0) || r.thinking_blocks > 0
+enum Observation<'a> {
+    Passive(&'a Performance),
+    Probe(&'a str),
+}
+
+impl Observation<'_> {
+    // A missing measurement neither advances nor resets a recovery streak.
+    fn clean(&self, rule: &str, r: &Audit) -> Result<Option<bool>> {
+        use AlertType::*;
+        let hits = match self {
+            Self::Probe(current) => return Ok((*current == rule).then_some(true)),
+            Self::Passive(hits) => hits,
+        };
+        if rule.starts_with("PROBE_") || rule.starts_with("QUOTA_") || rule == "FPD_DEGRADATION" {
+            return Ok(None);
         }
-        "THINKING_SHRINKING" => r.thinking_chars > 0,
-        "SIGNATURE_MISSING" | "SIGNATURE_FORMAT" => {
-            r.signature_complete && r.signature_format_valid == Some(true)
-        }
-        "CACHE_COLLAPSE" => r.cached_input_tokens.is_some(),
-        "BILLING_DROP" => r.visible_text_bytes > 0 && r.output_tokens.is_some(),
-        "TPS_ANOMALY_FAST" | "TPS_ANOMALY_SLOW" => r.tps.is_some(),
-        "TTFT_DRIFT" => r.ttft_any_ms.is_some(),
-        "SSE_CADENCE_SHIFT" => r.inter_event_ms_p50.is_some(),
-        "ID_PREFIX_SHIFT" => r.response_id.is_some(),
-        _ => true,
+        let kind = serde_json::from_value(json!(rule))?;
+        let observed = match kind {
+            TpsAnomalyFast | TpsAnomalySlow | TtftDrift | SseCadenceShift => {
+                return Ok(hits.get(&kind).map(|hit| !hit));
+            }
+            ModelMismatch => r
+                .returned_model
+                .as_deref()
+                .is_some_and(|m| !m.is_empty() && m != "<synthetic>"),
+            ReasoningDropped | ReasoningShrinking => {
+                r.reasoning_tokens.is_some_and(|v| v > 0)
+                    || r.thinking_blocks > 0
+                    || r.thinking_chars > 0
+            }
+            ThinkingShrinking => r.thinking_chars > 0,
+            SignatureMissing | SignatureFormat => {
+                r.signature_complete && r.signature_format_valid == Some(true)
+            }
+            CacheCollapse => r.cached_input_tokens.is_some(),
+            BillingDrop => r.visible_text_bytes > 0 && r.output_tokens.is_some(),
+            IdPrefixShift => r.response_id.is_some(),
+            _ => true,
+        };
+        Ok(observed.then_some(true))
     }
 }
+
+pub fn recovery_ready(
+    db: &Connection,
+    channel: Option<&str>,
+    model: &str,
+    rule: &str,
+    clean: bool,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "UPDATE incidents SET clean_streak=CASE WHEN ?1 THEN clean_streak+1 ELSE 0 END
+         WHERE channel_slug IS ?2 AND model=?3 AND rule_id=?4 AND state='open'
+         RETURNING clean_streak>=3",
+        params![clean, channel, model, rule],
+        |row| row.get(0),
+    )?)
+}
+
 fn incidents(
     db: &Connection,
     cfg: &ServerConfig,
     r: &Audit,
     model: &str,
-    probe_rule: Option<&str>,
+    observation: Observation<'_>,
 ) -> Result<()> {
     let now = Utc::now().timestamp();
     let suppress_front = cfg.downstream.enabled
         && r.source == AuditSource::Front
-        && probe_rule.is_none()
+        && matches!(observation, Observation::Passive(_))
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM audits WHERE source='channel' AND model=?1 AND unixepoch(ts)>=unixepoch(?2)-5)",
             params![model, r.ts],
@@ -347,60 +477,43 @@ fn incidents(
         let (id,acked):(i64,bool)=db.query_row(
             "INSERT INTO incidents(channel_slug,model,rule_id,state,severity,ts,updated_at,occurrences,message)
              VALUES(?,?,?,'open',?,?,?,1,?) ON CONFLICT DO UPDATE SET
-               updated_at=excluded.updated_at, occurrences=occurrences+1,
+               updated_at=excluded.updated_at, occurrences=occurrences+1, clean_streak=0,
                severity=excluded.severity,message=excluded.message
              RETURNING id,acked",
             params![r.channel_slug,model,rule.as_str(),severity.as_str(),r.ts,r.ts,config::redact(&a.message,"")],
             |row|Ok((row.get(0)?,row.get(1)?)))?;
         if !acked && !suppress_front {
-            notify::enqueue(db, &cfg.notifications, id, a.severity, &data, now)?;
+            notify::enqueue(db, &cfg.notifications, Some(id), a.severity, &data, now)?;
         }
     }
     if r.completed && r.error_schema.is_none() && !r.parse_capped {
         let mut stmt = db.prepare(
-            "SELECT id,rule_id,severity FROM incidents WHERE channel_slug IS ? AND model=? AND state='open'",
+            "SELECT id,rule_id FROM incidents WHERE channel_slug IS ? AND model=? AND state='open'",
         )?;
         let open = stmt
             .query_map(params![r.channel_slug, model], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, rule, sev) in open {
-            let same_source = match probe_rule {
-                Some(current) => rule == current,
-                None => {
-                    !rule.starts_with("PROBE_")
-                        && !rule.starts_with("QUOTA_")
-                        && rule != "FPD_DEGRADATION"
-                }
+        for (id, rule) in open {
+            if r.alerts.iter().any(|a| json!(a.kind) == rule) {
+                continue;
+            }
+            let Some(clean) = observation.clean(&rule, r)? else {
+                continue;
             };
-            if !same_source || !observed(&rule, r) || r.alerts.iter().any(|a| json!(a.kind) == rule)
-            {
+            if !recovery_ready(db, r.channel_slug.as_deref(), model, &rule, clean)? {
                 continue;
             }
             db.execute(
                 "UPDATE incidents SET state='recovered',updated_at=? WHERE id=?",
                 params![r.ts, id],
             )?;
-            let cancelled = notify::cancel_pending(
-                db,
-                r.channel_slug.as_deref(),
-                model,
-                &rule,
-                now,
-            )?;
-            if sev == "low" || cancelled || suppress_front {
-                continue;
-            }
             let data = json!({"ts":r.ts,"severity":"recovery","type":rule,"model":model,"channelSlug":r.channel_slug,"message":"异常已恢复"});
             notify::enqueue(
                 db,
                 &cfg.notifications,
-                id,
+                Some(id),
                 Severity::Recovery,
                 &data.to_string(),
                 now,
@@ -430,7 +543,11 @@ pub fn probe_result(
     };
     db.execute("INSERT INTO evidence(ts,source,channel_slug,model,rule_id,payload) VALUES(?,'probe',?,?,?,?)",params![r.ts,r.channel_slug,model,rule.as_str(),json!({"runId":id,"status":g.status,"score":(g.status!="INCONCLUSIVE").then_some(g.score),"details":g.details}).to_string()])?;
     if matches!(g.status, "FAIL" | "DEGRADED") {
-        let status_zh = if g.status == "FAIL" { "失败" } else { "降级" };
+        let status_zh = if g.status == "FAIL" {
+            "失败"
+        } else {
+            "降级"
+        };
         r.alerts.push(Alert::new(
             kind,
             if g.status == "FAIL" {
@@ -446,7 +563,13 @@ pub fn probe_result(
             ),
         ));
     }
-    incidents(db, cfg, &r, &model, rule.as_str())?;
+    incidents(
+        db,
+        cfg,
+        &r,
+        &model,
+        Observation::Probe(rule.as_str().unwrap()),
+    )?;
     // Preserve the latest measured passive coverage when an active grade arrives.
     if let Some(data)=values(db,"SELECT payload FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND unixepoch(ts)>unixepoch()-21600 ORDER BY id DESC LIMIT 1",params![r.channel_slug,model])?.pop(){
         let mut latest:Audit=serde_json::from_value(data)?;
@@ -482,7 +605,7 @@ pub fn verification(cfg: &ServerConfig, v: &VerifyRecord) -> Result<()> {
         cfg,
         &r,
         &identity::canonical(&v.requested_model),
-        Some("FPD_DEGRADATION"),
+        Observation::Probe("FPD_DEGRADATION"),
     )?;
     tx.commit()?;
     Ok(())
@@ -626,7 +749,12 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
                 "ts",
             ),
             ("notification_outbox", "sent_at IS NOT NULL", "created_at"),
-            ("incidents", "state='recovered'", "updated_at"),
+            // Keep the lifecycle available while a claimed send finishes (60 s lease).
+            (
+                "incidents",
+                "state='recovered' AND unixepoch(updated_at)<unixepoch()-60",
+                "updated_at",
+            ),
             ("live_baselines", "1", "ts"),
         ] {
             removed=tx.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {filter} ORDER BY {order} LIMIT ?)"),[((used-budget)/4096+1).min(512)])?;
@@ -709,7 +837,11 @@ mod tests {
         };
         assert_eq!(count(&db, "incidents"), 1);
         assert_eq!(count(&db, "notification_outbox"), 1);
-        for _ in 0..2 {
+        assert_eq!(
+            notify::accept_pending(&db, Utc::now().timestamp()).unwrap(),
+            1
+        );
+        for _ in 0..3 {
             persist(&db, &cfg, &mut record()).unwrap();
         }
         assert_eq!(count(&db, "notification_outbox"), 2);
@@ -751,6 +883,10 @@ mod tests {
                 .unwrap()
         };
 
+        let clean = Performance::from([(AlertType::TpsAnomalySlow, false)]);
+        let observe = |r: &Audit| {
+            incidents(&db, &cfg, r, "gpt-6.3-astra", Observation::Passive(&clean)).unwrap()
+        };
         // 1. Low incident + recovery -> 0 outbox rows
         let mut low = record();
         low.alerts.push(Alert::new(
@@ -758,9 +894,11 @@ mod tests {
             Severity::Low,
             "慢".into(),
         ));
-        incidents(&db, &cfg, &low, "gpt-6.3-astra", None).unwrap();
+        observe(&low);
         assert_eq!(outbox_count(&db), 0);
-        incidents(&db, &cfg, &record(), "gpt-6.3-astra", None).unwrap();
+        for _ in 0..3 {
+            observe(&record());
+        }
         assert_eq!(outbox_count(&db), 0);
 
         // 2. Medium incident recovering before 15m delay -> cancels pending & sends 0 recovery
@@ -771,11 +909,13 @@ mod tests {
             Severity::Medium,
             "缺失".into(),
         ));
-        incidents(&db, &cfg, &med, "gpt-6.3-astra", None).unwrap();
+        observe(&med);
         assert_eq!(outbox_count(&db), 1);
         let mut ok = record();
         ok.reasoning_tokens = Some(20);
-        incidents(&db, &cfg, &ok, "gpt-6.3-astra", None).unwrap();
+        for _ in 0..3 {
+            observe(&ok);
+        }
         assert_eq!(outbox_count(&db), 0);
 
         // 3. Downstream channel audit suppresses duplicate front notification within 5s
@@ -790,5 +930,303 @@ mod tests {
         front.returned_model = Some("gpt-6-luna".into());
         persist(&db, &cfg, &mut front).unwrap();
         assert_eq!(outbox_count(&db), 1);
+    }
+
+    fn legacy_schema(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "CREATE TABLE incidents(id INTEGER PRIMARY KEY, channel_slug TEXT, model TEXT, rule_id TEXT,
+                state TEXT, severity TEXT, ts TEXT, updated_at TEXT, occurrences INTEGER, acked INTEGER DEFAULT 0, message TEXT);
+             CREATE TABLE notification_outbox(id INTEGER PRIMARY KEY, destination TEXT, dedup_key TEXT,
+                created_at INTEGER, next_attempt INTEGER, attempts INTEGER DEFAULT 0, sent_at INTEGER,payload TEXT);",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_links_renamed_quota_by_id_and_opening_time() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        legacy_schema(&db)?;
+        let cfg = config::parse_config(
+            r#"{"notify":{"telegram":{"chatId":42},"webhook":{"url":"https://example.org/new"}}}"#,
+        )?;
+        let opened = "2026-12-22T15:00:00Z";
+        db.execute(
+            "INSERT INTO incidents(id,channel_slug,model,rule_id,state,severity,ts)
+             VALUES(42,'moved','renamed (alice)','QUOTA_5H_HIGH','open','high',?)",
+            [opened],
+        )?;
+        for (dest, id, ts, sent) in [
+            ("telegram", 42, opened, Some(101)),
+            ("webhook", 42, opened, None),
+            ("webhook", 41, opened, None),
+            ("webhook", 42, "2026-12-21T15:00:00Z", None),
+        ] {
+            let key = format!(r#"{dest}:quota:{id}:"high":"{ts}":1800"#);
+            let event = json!({"ts":ts,"type":"QUOTA_5H_HIGH","severity":"high",
+                              "channelSlug":"old","model":"original (alice)"});
+            db.execute(
+                "INSERT INTO notification_outbox(destination,dedup_key,created_at,next_attempt,sent_at,payload)
+                 VALUES(?,?,100,100,?,?)",
+                params![dest,key,sent,event.to_string()],
+            )?;
+        }
+        for _ in 0..2 {
+            init(&mut db, &cfg)?;
+            assert_eq!(values(&db,
+                "SELECT json_array(destination,json_extract(payload,'$.incidentId'),sent_at,recipient)
+                 FROM notification_outbox ORDER BY id",[])?,
+                vec![json!(["telegram",42,101,notify::recipient(&cfg.notifications,"telegram")?]),
+                     json!(["webhook",42,null,notify::recipient(&cfg.notifications,"webhook")?])]);
+            assert_eq!(
+                values(
+                    &db,
+                    "SELECT json_array(incident_id,destination,recipient,delivered_at) FROM incident_deliveries",
+                    []
+                )?,
+                vec![json!([
+                    42,
+                    "telegram",
+                    notify::recipient(&cfg.notifications, "telegram")?,
+                    101
+                ])]
+            );
+        }
+        assert_eq!(notify::accept_pending(&db, 102)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_binds_transport_only_receipts_once() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        legacy_schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO incidents(id,state,ts) VALUES(1,'open','start');
+             CREATE TABLE incident_deliveries(incident_id INTEGER NOT NULL, destination TEXT NOT NULL,
+                delivered_at INTEGER NOT NULL, PRIMARY KEY(incident_id,destination),
+                FOREIGN KEY(incident_id) REFERENCES incidents(id) ON DELETE CASCADE);
+             INSERT INTO incident_deliveries VALUES(1,'telegram',100);",
+        )?;
+        let mut cfg =
+            config::parse_config(r#"{"notify":{"telegram":{"enabled":true,"chatId":42}}}"#)?;
+        init(&mut db, &cfg)?;
+        let original = notify::recipient(&cfg.notifications, "telegram")?;
+        cfg.notifications.telegram.chat_id = json!(43);
+        init(&mut db, &cfg)?;
+        assert_eq!(
+            values(
+                &db,
+                "SELECT json_array(incident_id,destination,recipient,delivered_at) FROM incident_deliveries",
+                []
+            )?,
+            vec![json!([1, "telegram", original, 100])]
+        );
+        notify::enqueue(
+            &db,
+            &cfg.notifications,
+            Some(1),
+            Severity::Recovery,
+            r#"{"type":"MODEL_MISMATCH"}"#,
+            200,
+        )?;
+        assert!(values(&db, "SELECT payload FROM notification_outbox", [])?.is_empty());
+        db.execute("DELETE FROM incidents", [])?;
+        assert!(values(&db, "SELECT json(incident_id) FROM incident_deliveries", [])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_existing_incidents_idempotently() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("legacy.db");
+        let cfg = config::parse_config("{}")?;
+        let db = connect(&path)?;
+        legacy_schema(&db)?;
+        db.execute("INSERT INTO incidents(model,rule_id,state,occurrences,ts) VALUES('m','MODEL_MISMATCH','open',7,'2026-01-02')",[])?;
+        for ts in ["2026-01-01", "2026-01-02"] {
+            let event = json!({"ts":ts,"model":"m","type":"MODEL_MISMATCH","severity":"critical"});
+            db.execute("INSERT INTO notification_outbox(destination,sent_at,payload) VALUES('telegram',1,?)", [event.to_string()])?;
+        }
+        drop(db);
+        for expected in [0, 1] {
+            let mut db = connect(&path)?;
+            init(&mut db, &cfg)?;
+            let row = db.query_row("SELECT clean_streak,occurrences FROM incidents", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            assert_eq!(row, (expected, 7));
+            let linked = values(
+                &db,
+                "SELECT payload FROM notification_outbox ORDER BY id",
+                [],
+            )?;
+            assert!(linked[0]["incidentId"].is_null());
+            assert_eq!(linked[1]["incidentId"], 1);
+            assert_eq!(db.query_row("SELECT delivered_at FROM incident_deliveries WHERE incident_id=1 AND destination='telegram'",[],|row|row.get::<_,i64>(0))?,1);
+            db.execute("UPDATE incidents SET clean_streak=1", [])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_recovery_resets_and_suppressed_reopen_has_no_recovery() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let mut cfg = config::parse_config("{}")?;
+        cfg.notifications.telegram.enabled = true;
+        init(&mut db, &cfg)?;
+        let observe = |model: Option<&str>| {
+            let mut r = record();
+            r.returned_model = model.map(str::to_owned);
+            persist(&db, &cfg, &mut r)
+        };
+        let state = || {
+            db.query_row(
+                "SELECT state,clean_streak FROM incidents ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        let clean = Some("gpt-6.3-astra");
+        let mismatch = Some("gpt-6-luna");
+        observe(mismatch)?;
+        assert_eq!(state()?, ("open".into(), 0));
+        assert_eq!(notify::accept_pending(&db, Utc::now().timestamp())?, 1);
+        observe(clean)?;
+        observe(None)?;
+        assert_eq!(state()?, ("open".into(), 1));
+        observe(clean)?;
+        assert_eq!(state()?, ("open".into(), 2));
+        for _ in 0..2 {
+            observe(mismatch)?;
+            assert_eq!(state()?, ("open".into(), 0));
+            for n in 1..=2 {
+                observe(clean)?;
+                assert_eq!(state()?, ("open".into(), n));
+            }
+            observe(clean)?;
+            assert_eq!(state()?, ("recovered".into(), 3));
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM notification_outbox", [], |r| r
+                .get::<_, usize>(0))?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_streaks_are_per_bucket_and_jitter_interrupts_recovery() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let cfg = config::parse_config("{}")?;
+        init(&mut db, &cfg)?;
+        let observe = |tps, effort: &str| -> Result<bool> {
+            let mut r = record();
+            r.requested_effort = Some(effort.into());
+            r.tps = tps;
+            persist(&db, &cfg, &mut r)?;
+            Ok(r.alerts.iter().any(|a| a.kind == AlertType::TpsAnomalyFast))
+        };
+        for effort in ["low", "none"] {
+            for _ in 0..6 {
+                observe(Some(90.), effort)?;
+            }
+            for _ in 0..2 {
+                assert!(!observe(Some(300.), effort)?);
+            }
+        }
+        assert!(observe(Some(300.), "low")?);
+        let streak = || {
+            db.query_row(
+                "SELECT clean_streak FROM incidents WHERE state='open'",
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+        };
+        for _ in 0..2 {
+            observe(Some(90.), "low")?;
+        }
+        observe(None, "low")?;
+        assert_eq!(streak()?, 2);
+        assert!(!observe(Some(300.), "low")?);
+        assert_eq!(streak()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn availability_quarantines_samples_but_persists_streak_resets() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let cfg = config::parse_config("{}")?;
+        init(&mut db, &cfg)?;
+        let key = detector::key(&record());
+        let observe = |tps| -> Result<Vec<AlertType>> {
+            let mut r = record();
+            r.tps = Some(tps);
+            persist(&db, &cfg, &mut r)?;
+            Ok(r.alerts.into_iter().map(|a| a.kind).collect())
+        };
+        for _ in 0..5 {
+            observe(90.)?;
+        }
+        for _ in 0..2 {
+            assert!(observe(300.)?.is_empty());
+        }
+        for _ in 0..3 {
+            let mut r = record();
+            r.completed = false;
+            r.status = 503;
+            r.error_schema = Some("unavailable".into());
+            persist(&db, &cfg, &mut r)?;
+        }
+        assert_eq!(observe(90.)?, [AlertType::Availability]);
+        assert_eq!(live(&db, &key)?.count, 5);
+        for hit in 1..=3 {
+            let alerts = observe(300.)?;
+            assert_eq!(alerts.contains(&AlertType::TpsAnomalyFast), hit == 3);
+        }
+        assert_eq!(live(&db, &key)?.count, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_cancels_pending_high_and_critical_without_receipts() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let mut cfg = config::parse_config("{}")?;
+        cfg.notifications.telegram.enabled = true;
+        cfg.notifications.webhook.enabled = true;
+        init(&mut db, &cfg)?;
+        let mut anomaly = record();
+        anomaly.returned_model = Some("gpt-6-luna".into());
+        anomaly.signature_kind = Some("openai_encrypted".into());
+        anomaly.signature_format_valid = Some(false);
+        persist(&db, &cfg, &mut anomaly)?;
+        assert_eq!(
+            db.execute(
+                "UPDATE notification_outbox SET attempts=1,next_attempt=unixepoch()+30",
+                []
+            )?,
+            4
+        );
+        for _ in 0..3 {
+            let mut clean = record();
+            clean.signature_kind = Some("openai_encrypted".into());
+            clean.signature_complete = true;
+            clean.signature_format_valid = Some(true);
+            persist(&db, &cfg, &mut clean)?;
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM incidents WHERE state='recovered'",
+                [],
+                |row| row.get::<_, usize>(0)
+            )?,
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM notification_outbox", [], |row| row
+                .get::<_, usize>(
+                0
+            ))?,
+            0
+        );
+        Ok(())
     }
 }

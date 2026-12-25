@@ -285,11 +285,18 @@ pub fn evaluate_entries(
         } else {
             (false, None)
         };
-        let alerted = used >= threshold
-            || (was_alerted
-                && used > recover
-                && !resets_advanced(prev_resets.as_deref(), win.resets_at.as_deref()));
-        let alerted_resets = if alerted {
+        let over_limit = used >= threshold;
+        let alerted = if was_alerted {
+            let clean = !over_limit
+                && (used <= recover
+                    || resets_advanced(prev_resets.as_deref(), win.resets_at.as_deref()));
+            !storage::recovery_ready(&tx, Some(&channel_slug), &model_label, rule_str, clean)?
+        } else {
+            over_limit
+        };
+        let alerted_resets = if over_limit {
+            win.resets_at.as_ref()
+        } else if alerted {
             prev_resets.as_ref().or(win.resets_at.as_ref())
         } else {
             None
@@ -318,24 +325,12 @@ pub fn evaluate_entries(
                 )?;
                 (tx.last_insert_rowid(), Severity::High)
             } else {
-                let open = tx
-                    .query_row(
-                        "UPDATE incidents SET state='recovered',updated_at=?,message=?
+                let id = tx.query_row(
+                    "UPDATE incidents SET state='recovered',updated_at=?,message=?
                      WHERE channel_slug=? AND model=? AND rule_id=? AND state='open' RETURNING id",
-                        params![now_ts, msg, channel_slug, model_label, rule_str],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let id = if let Some(id) = open {
-                    id
-                } else {
-                    tx.execute(
-                        "INSERT INTO incidents(channel_slug,model,rule_id,state,severity,ts,updated_at,occurrences,message)
-                         VALUES(?,?,?,'recovered','recovery',?,?,1,?)",
-                        params![channel_slug,model_label,rule_str,now_ts,now_ts,msg],
-                    )?;
-                    tx.last_insert_rowid()
-                };
+                    params![now_ts, msg, channel_slug, model_label, rule_str],
+                    |r| r.get(0),
+                )?;
                 (id, Severity::Recovery)
             };
             let payload = json!({
@@ -360,7 +355,14 @@ pub fn evaluate_entries(
                     "INSERT INTO evidence(ts,source,channel_slug,model,rule_id,payload) VALUES(?,'quota',?,?,?,?)",
                     params![now_ts, channel_slug, model_label, rule_str, payload],
                 )?;
-            notify::enqueue(&tx, &cfg.notifications, id, severity, &payload, now_epoch)?;
+            notify::enqueue(
+                &tx,
+                &cfg.notifications,
+                Some(id),
+                severity,
+                &payload,
+                now_epoch,
+            )?;
         } else if alerted {
             tx.execute("UPDATE incidents SET updated_at=?,message=? WHERE channel_slug=? AND model=? AND rule_id=? AND state='open'",
                     params![now_ts,msg,channel_slug,model_label,rule_str])?;
@@ -675,19 +677,22 @@ mod tests {
         assert_eq!(outbox(&db).len(), 2);
 
         // 5h recovers to 0% (7d still at 93%): 5h sends recovery once
-        let t = evaluate_entries(
-            &mut db,
-            &cfg,
-            &[sample_entry(
-                0.0,
-                "2026-12-22T17:00:00Z",
-                93.0,
-                "2026-12-28T00:00:00Z",
-            )],
-            "2026-12-22T12:05:00Z",
-            12000,
-        )?;
-        assert_eq!(t, 1);
+        assert_eq!(notify::accept_pending(&db, 1900)?, 2);
+        for expected in [0, 0, 1] {
+            let t = evaluate_entries(
+                &mut db,
+                &cfg,
+                &[sample_entry(
+                    0.0,
+                    "2026-12-22T17:00:00Z",
+                    93.0,
+                    "2026-12-28T00:00:00Z",
+                )],
+                "2026-12-22T12:05:00Z",
+                12000,
+            )?;
+            assert_eq!(t, expected);
+        }
         assert_eq!(
             outbox(&db),
             vec![
@@ -698,19 +703,21 @@ mod tests {
         );
 
         // Stays recovered: no duplicate recovery
-        let t = evaluate_entries(
-            &mut db,
-            &cfg,
-            &[sample_entry(
-                10.0,
-                "2026-12-22T17:00:00Z",
-                0.0,
-                "2027-01-04T00:00:00Z",
-            )],
-            "2026-12-28T00:05:00Z",
-            20000,
-        )?;
-        assert_eq!(t, 1); // only 7d recovered
+        for expected in [0, 0, 1] {
+            let t = evaluate_entries(
+                &mut db,
+                &cfg,
+                &[sample_entry(
+                    10.0,
+                    "2026-12-22T17:00:00Z",
+                    0.0,
+                    "2027-01-04T00:00:00Z",
+                )],
+                "2026-12-28T00:05:00Z",
+                20000,
+            )?;
+            assert_eq!(t, expected);
+        }
         assert_eq!(
             outbox(&db),
             vec![
@@ -777,6 +784,13 @@ mod tests {
             ..row.windows[0].clone()
         });
         assert_eq!(poll(&mut db, &cfg, &[row.clone()])?, 2);
+        assert_eq!(notify::accept_pending(&db, 1000)?, 2);
+        storage::prune(&mut db, 7, u64::MAX)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM notification_outbox", [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
         storage::init(&mut db, &cfg)?;
         assert_eq!(poll(&mut db, &cfg, &[row.clone()])?, 0);
         assert_eq!(poll(&mut db, &cfg, &[])?, 0);
@@ -789,17 +803,32 @@ mod tests {
         assert_eq!(poll(&mut db, &cfg, &[row.clone()])?, 0);
         row.error = None;
         row.name = Some("renamed".into());
+        cfg.channels = config::parse_config(r#"{"channels":[{"slug":"moved","upstream":"http://127.0.0.1:3425","model":"codex/gpt-6"}]}"#)?.channels;
         row.windows[1].used = 89.;
         row.windows[1].resets_at = Some("2026-12-28T00:01:00Z".into());
+        for _ in 0..2 {
+            assert_eq!(poll(&mut db, &cfg, &[row.clone()])?, 0);
+        }
         assert_eq!(poll(&mut db, &cfg, &[row.clone()])?, 2);
         assert_eq!(list(&db, &cfg)?["items"][0]["stale"], false);
+        let recoveries = storage::values(
+            &db,
+            "SELECT payload FROM notification_outbox ORDER BY id",
+            [],
+        )?;
+        assert_eq!(recoveries.len(), 2);
+        for item in recoveries {
+            assert_eq!(item["severity"], "recovery");
+            assert!(item["model"].as_str().unwrap().contains("renamed"));
+            assert_eq!(item["channelSlug"], "moved");
+        }
         row.windows[0].used = 90.;
         assert_eq!(poll(&mut db, &cfg, &[row])?, 1);
         for (table, n) in [
             ("incidents", 3),
             ("incidents WHERE state='open'", 1),
             ("evidence", 5),
-            ("notification_outbox", 5),
+            ("notification_outbox", 3),
         ] {
             assert_eq!(
                 db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
@@ -821,6 +850,52 @@ mod tests {
             .len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn renewed_breach_uses_the_new_reset_for_recovery() -> Result<()> {
+        let cfg = config::parse_config(r#"{"quota":{"enabled":true}}"#)?;
+        let mut db = Connection::open_in_memory()?;
+        storage::init(&mut db, &cfg)?;
+        let first = "2026-12-22T12:00:00Z";
+        let next = "2026-12-22T17:00:00Z";
+        let poll = |db: &mut Connection, used, reset: &str| {
+            evaluate_entries(
+                db,
+                &cfg,
+                &[sample_entry(used, reset, 0., "2026-12-28T00:00:00Z")],
+                &config::now(),
+                100,
+            )
+        };
+        assert_eq!(poll(&mut db, 91., first)?, 1);
+        for _ in 0..2 {
+            assert_eq!(poll(&mut db, 87., next)?, 0);
+        }
+        assert_eq!(poll(&mut db, 90., next)?, 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT alerted_resets_at FROM quota_states WHERE alerted=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            next
+        );
+        for _ in 0..3 {
+            assert_eq!(poll(&mut db, 87., next)?, 0);
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT clean_streak FROM incidents WHERE state='open'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        for expected in [0, 0, 1] {
+            assert_eq!(poll(&mut db, 85., next)?, expected);
+        }
         Ok(())
     }
 }

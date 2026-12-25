@@ -70,6 +70,7 @@ fn check(r: &Audit, b: &mut Live, g: Option<&Live>) -> Vec<Alert> {
         &cfg(),
         &Aliases::default(),
     )
+    .0
 }
 #[test]
 fn frozen_reference_resists_gradual_poisoning() {
@@ -81,7 +82,7 @@ fn frozen_reference_resists_gradual_poisoning() {
         assert!(check(&r, &mut b, None).is_empty());
     }
     let g = b.clone();
-    assert_eq!(g.short.len(), 20);
+    assert_eq!(g.short.len(), 30);
     let mut flags = vec![];
     for i in 1..=100 {
         r.reasoning_tokens = Some(120 - i);
@@ -156,10 +157,8 @@ fn quarantine_and_passive_rules() {
         ReasoningDropped,
         HeaderShift,
         IdPrefixShift,
-        SignatureMissing,
         BillingDrop,
         CacheCollapse,
-        SseCadenceShift,
     ] {
         assert!(flags.iter().any(|a| a.kind == kind), "{kind:?}");
     }
@@ -262,4 +261,165 @@ fn tool_call_turns_do_not_false_positive_on_reasoning() {
             .any(|a| matches!(a.kind, ReasoningShrinking | ThinkingShrinking)),
         "unexpected flags: {flags:?}"
     );
+}
+
+#[test]
+fn historical_signature_requires_reasoning_or_an_unexpected_kind() {
+    let mut live = Live::default();
+    let mut r = sample();
+    r.signature_kind = Some("openai_encrypted".into());
+    r.signature_complete = true;
+    r.requested_effort = Some("high".into());
+    r.reasoning_tokens = Some(50);
+    for _ in 0..5 {
+        assert!(check(&r, &mut live, None).is_empty());
+    }
+    r.signature_kind = None;
+    r.signature_complete = false;
+    r.reasoning_tokens = Some(0);
+    let flags = check(&r, &mut live, None);
+    assert!(flags.iter().any(|a| a.kind == ReasoningDropped));
+    assert!(!flags.iter().any(|a| a.kind == SignatureMissing));
+    for (tokens, chars, blocks, kind) in [
+        (1, 0, 0, None),
+        (0, 1, 0, None),
+        (0, 0, 1, None),
+        (0, 0, 0, Some("claude")),
+    ] {
+        r.reasoning_tokens = Some(tokens);
+        r.thinking_chars = chars;
+        r.thinking_blocks = blocks;
+        r.signature_kind = kind.map(str::to_owned);
+        r.signature_complete = kind.is_some();
+        assert!(
+            check(&r, &mut live, None)
+                .iter()
+                .any(|a| a.kind == SignatureMissing && a.severity == High)
+        );
+    }
+    assert_eq!(live.count, 5);
+    let mut r = sample();
+    r.protocol = Protocol::Anthropic;
+    r.thinking_chars = 1;
+    assert_eq!(
+        check(&r, &mut Live::default(), None)[0].kind,
+        SignatureMissing
+    );
+}
+
+#[test]
+fn performance_requires_three_hits_and_soft_alerts_keep_learning() {
+    let mut base = Live::default();
+    let mut clean = sample();
+    clean.inter_event_ms_p50 = Some(20.);
+    for _ in 0..6 {
+        check(&clean, &mut base, None);
+    }
+    let mut live = base.clone();
+    let mut jitter = sample();
+    jitter.tps = Some(200.);
+    jitter.ttft_ms = Some(4000);
+    jitter.inter_event_ms_p50 = Some(100.);
+    for r in [&jitter, &jitter, &clean, &jitter, &jitter] {
+        assert!(check(r, &mut live, Some(&base)).is_empty());
+    }
+    let flags = check(&jitter, &mut live, Some(&base));
+    for kind in [TpsAnomalyFast, TtftDrift, SseCadenceShift] {
+        assert!(flags.iter().any(|a| a.kind == kind));
+    }
+    assert_eq!(live.count, 12);
+    jitter.tps = Some(300.);
+    assert!(
+        check(&jitter, &mut live, Some(&base))
+            .iter()
+            .any(|a| a.kind == TpsAnomalyFast && a.severity == High)
+    );
+    assert_eq!(live.count, 12);
+    jitter.tps = Some(20.);
+    for n in 1..=3 {
+        let flags = check(&jitter, &mut live, Some(&base));
+        assert_eq!(flags.iter().any(|a| a.kind == TpsAnomalySlow), n == 3);
+        assert!(flags.iter().any(|a| a.kind == SseCadenceShift));
+    }
+    assert_eq!(live.count, 15);
+}
+
+#[test]
+fn configurable_rolling_window_clamps_and_shrinks_in_place() {
+    let mut live = Live::default();
+    let mut c = cfg();
+    let r = sample();
+    let sample = Sample::extract(&r, &c);
+    for (configured, expected) in [(37, 37), (500, 200), (0, 10)] {
+        c.max_window_samples = configured;
+        for _ in 0..=expected {
+            evaluate(&r, &sample, &mut live, None, &c, &Aliases::default());
+        }
+        assert_eq!(live.short.len(), expected);
+    }
+}
+
+#[test]
+fn extreme_tps_is_quarantined_before_confirmation() {
+    let mut live = Live::default();
+    for _ in 0..5 {
+        check(&sample(), &mut live, None);
+    }
+    let mut spike = sample();
+    spike.tps = Some(300.);
+    for hit in 1..=3 {
+        let flags = check(&spike, &mut live, None);
+        assert_eq!(
+            flags
+                .iter()
+                .any(|a| a.kind == TpsAnomalyFast && a.severity == High),
+            hit == 3
+        );
+        assert_eq!(live.count, 5);
+        assert_eq!(live.short.len(), 5);
+    }
+}
+
+#[test]
+fn fingerprint_changes_cannot_replace_the_reference() {
+    for rule in [HeaderShift, IdPrefixShift] {
+        let mut live = Live::default();
+        for _ in 0..5 {
+            check(&sample(), &mut live, None);
+        }
+        let mut changed = sample();
+        if rule == HeaderShift {
+            changed.headers_fingerprint = "other".into();
+        } else {
+            changed.response_id = Some("msg_abc".into());
+        }
+        for _ in 0..12 {
+            assert!(
+                check(&changed, &mut live, None)
+                    .iter()
+                    .any(|a| a.kind == rule)
+            );
+        }
+        assert_eq!(live.count, 5);
+        assert!(check(&sample(), &mut live, None).is_empty());
+    }
+}
+
+#[test]
+fn confirmed_medium_fast_tps_triggers_verification_without_quarantine() {
+    let mut live = Live::default();
+    for _ in 0..5 {
+        check(&sample(), &mut live, None);
+    }
+    let mut fast = sample();
+    fast.tps = Some(200.);
+    for _ in 0..2 {
+        assert!(check(&fast, &mut live, None).is_empty());
+    }
+    let alerts = check(&fast, &mut live, None);
+    let alert = alerts.iter().find(|a| a.kind == TpsAnomalyFast).unwrap();
+    assert_eq!(alert.severity, Medium);
+    assert!(alert.hard());
+    assert!(!alert.quarantines_baseline());
+    assert_eq!(live.count, 8);
 }

@@ -1,7 +1,8 @@
 use crate::{
     identity::{self, normalize},
     types::{
-        Alert, AlertType::*, Aliases, Anomaly, Audit, AuditSource, Protocol, Provider, Severity::*,
+        Alert, AlertType, AlertType::*, Aliases, Anomaly, Audit, AuditSource, Protocol, Provider,
+        Severity::*,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,8 @@ impl Drift {
 pub struct Live {
     pub short: VecDeque<Sample>,
     drift: BTreeMap<String, Drift>,
+    #[serde(default)]
+    streaks: BTreeMap<AlertType, u8>,
     pub count: u64,
     pub golden_id: Option<i64>,
 }
@@ -200,6 +203,7 @@ impl Live {
     pub fn reset_drift(&mut self, id: Option<i64>) {
         self.golden_id = id;
         self.drift.clear();
+        self.streaks.clear();
     }
     pub fn summary(&self) -> BTreeMap<String, f64> {
         let mut series: BTreeMap<String, Vec<f64>> = BTreeMap::new();
@@ -215,6 +219,10 @@ impl Live {
     }
 }
 
+// Absent rules lacked a qualifying measurement. A sub-threshold hit is still
+// anomalous for recovery, even though it does not yet open an incident.
+pub type Performance = BTreeMap<AlertType, bool>;
+
 pub fn evaluate(
     r: &Audit,
     sample: &Sample,
@@ -222,8 +230,9 @@ pub fn evaluate(
     golden: Option<&Live>,
     cfg: &Anomaly,
     aliases: &Aliases,
-) -> Vec<Alert> {
+) -> (Vec<Alert>, Performance) {
     let mut alerts = vec![];
+    let mut performance = Performance::new();
     if !r.completed
         || !(200..300).contains(&r.status)
         || r.error_schema.is_some()
@@ -232,7 +241,7 @@ pub fn evaluate(
         || r.requested_model.as_deref().is_none_or(str::is_empty)
         || matches!(r.source, AuditSource::Probe | AuditSource::Legacy)
     {
-        return alerts;
+        return (alerts, performance);
     }
     let requested = r.requested_model.as_deref().unwrap();
     if let Some(ret) = &r.returned_model {
@@ -268,11 +277,15 @@ pub fn evaluate(
     {
         flag(SignatureFormat, High, "思考签名格式异常或不完整");
     }
+    let window = cfg.max_window_samples.clamp(10, 200);
+    if live.short.len() > window {
+        live.short.drain(..live.short.len() - window);
+    }
     let base = golden.unwrap_or(live);
     let warm = if golden.is_some() {
         1
     } else {
-        cfg.warmup_samples.clamp(1, 20)
+        cfg.warmup_samples.clamp(1, window)
     };
     let changed = |observed: Option<&str>, values: Vec<&str>| {
         let mut counts = BTreeMap::new();
@@ -284,15 +297,17 @@ pub fn evaluate(
                 .into_iter()
                 .any(|(value, n)| n * 5 >= base.short.len() * 4 && Some(value) != observed)
     };
-    if changed(
-        sample.signature.as_deref(),
-        base.short
-            .iter()
-            .filter_map(|s| s.signature.as_deref())
-            .collect(),
-    ) || (r.protocol == Protocol::Anthropic
-        && r.thinking_chars > 0
-        && r.signature_kind.is_none())
+    let reasoning =
+        r.reasoning_tokens.unwrap_or_default() > 0 || r.thinking_chars > 0 || r.thinking_blocks > 0;
+    if ((sample.signature.is_some() || reasoning)
+        && changed(
+            sample.signature.as_deref(),
+            base.short
+                .iter()
+                .filter_map(|s| s.signature.as_deref())
+                .collect(),
+        ))
+        || (r.protocol == Protocol::Anthropic && r.thinking_chars > 0 && r.signature_kind.is_none())
     {
         flag(SignatureMissing, High, "预期的思考签名缺失");
     }
@@ -318,7 +333,7 @@ pub fn evaluate(
         flag(IdPrefixShift, Medium, "响应 ID 前缀发生变化");
     }
     let mut drift = live.drift.clone();
-    let mut cadence = false;
+    let mut cadence = None;
     let mut depth = false;
     for (key, &x) in &sample.metrics {
         let history = base
@@ -333,25 +348,18 @@ pub fn evaluate(
         let ratio = x / mid.max(0.001);
         match key.as_str() {
             "r/o" | "r/v" if mid > 0. && ratio < 0.5 => depth = true,
-            "thinking" if mid > 0. && ratio < 0.5 => flag(
-                ThinkingShrinking,
-                Low,
-                "思考长度低于参考基线的一半",
-            ),
-            "billing" if mid > 0. && ratio < 0.65 => flag(
-                BillingDrop,
-                Medium,
-                "可见字节与计费 token 比例下降",
-            ),
-            "cache" if mid >= 0.2 && ratio < 0.4 => {
-                flag(CacheCollapse, Medium, "缓存命中率骤降")
+            "thinking" if mid > 0. && ratio < 0.5 => {
+                flag(ThinkingShrinking, Low, "思考长度低于参考基线的一半")
             }
-            "gap50" | "gap95" | "size50" | "size95"
-                if (x - mid).abs() > 5. && !(0.33..=3.).contains(&ratio) =>
-            {
-                cadence = true
+            "billing" if mid > 0. && ratio < 0.65 => {
+                flag(BillingDrop, Medium, "可见字节与计费 token 比例下降")
             }
-            "burst" | "empty" if (x - mid).abs() > 0.4 => cadence = true,
+            "cache" if mid >= 0.2 && ratio < 0.4 => flag(CacheCollapse, Medium, "缓存命中率骤降"),
+            "gap50" | "gap95" | "size50" | "size95" => {
+                *cadence.get_or_insert(false) |=
+                    (x - mid).abs() > 5. && !(0.33..=3.).contains(&ratio);
+            }
+            "burst" | "empty" => *cadence.get_or_insert(false) |= (x - mid).abs() > 0.4,
             "tps" | "ttft" => {
                 let logs = history.iter().map(|v| v.ln_1p()).collect::<Vec<_>>();
                 let center = median(&logs).unwrap();
@@ -359,11 +367,17 @@ pub fn evaluate(
                     median(&logs.iter().map(|v| (v - center).abs()).collect::<Vec<_>>()).unwrap();
                 let z = (x.ln_1p() - center) / (1.4826 * mad).max(0.12);
                 let shifted = drift.entry(key.clone()).or_default().update(z);
-                if key == "ttft" && shifted {
-                    flag(TtftDrift, Medium, "首字延迟 (TTFT) 发生漂移");
-                }
-                if key == "tps" {
-                    if ratio >= cfg.tps_high_ratio || (shifted && z > 0.) {
+                if key == "ttft" {
+                    performance.insert(TtftDrift, shifted);
+                    if shifted {
+                        flag(TtftDrift, Medium, "首字延迟 (TTFT) 发生漂移");
+                    }
+                } else {
+                    let fast = ratio >= cfg.tps_high_ratio || (shifted && z > 0.);
+                    let slow = !fast && (ratio <= cfg.tps_low_ratio || shifted);
+                    performance.insert(TpsAnomalyFast, fast);
+                    performance.insert(TpsAnomalySlow, slow);
+                    if fast {
                         flag(
                             TpsAnomalyFast,
                             if ratio >= cfg.tps_extreme_ratio {
@@ -373,7 +387,7 @@ pub fn evaluate(
                             },
                             "生成速度异常偏快",
                         );
-                    } else if ratio <= cfg.tps_low_ratio || shifted {
+                    } else if slow {
                         flag(TpsAnomalySlow, Low, "生成速度异常偏慢");
                     }
                 }
@@ -381,27 +395,34 @@ pub fn evaluate(
             _ => {}
         }
     }
-    if cadence {
-        flag(SseCadenceShift, Low, "流式 SSE 推送节奏发生变化");
+    if let Some(shifted) = cadence {
+        performance.insert(SseCadenceShift, shifted);
+        if shifted {
+            flag(SseCadenceShift, Low, "流式 SSE 推送节奏发生变化");
+        }
     }
     if depth {
-        flag(
-            ReasoningShrinking,
-            Medium,
-            "推理占比低于参考基线的一半",
-        );
+        flag(ReasoningShrinking, Medium, "推理占比低于参考基线的一半");
     }
-    if !alerts.iter().any(Alert::hard) {
+    for (&rule, &hit) in &performance {
+        let streak = live.streaks.entry(rule).or_default();
+        *streak = if hit { (*streak + 1).min(3) } else { 0 };
+    }
+    // Quarantine raw candidates even when the alert has not reached its third hit.
+    if !alerts
+        .iter()
+        .chain(&r.alerts)
+        .any(Alert::quarantines_baseline)
+    {
         live.drift = drift;
-    }
-    if alerts.is_empty() {
-        if live.short.len() == 20 {
+        if live.short.len() == window {
             live.short.pop_front();
         }
         live.short.push_back(sample.clone());
         live.count += 1;
     }
-    alerts
+    alerts.retain(|a| live.streaks.get(&a.kind).is_none_or(|&n| n >= 3));
+    (alerts, performance)
 }
 #[cfg(test)]
 mod tests;

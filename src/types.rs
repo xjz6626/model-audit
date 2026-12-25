@@ -33,7 +33,7 @@ pub enum Protocol {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AlertType {
     ModelMismatch,
@@ -99,6 +99,20 @@ impl Alert {
             self.kind,
             AlertType::ModelMismatch | AlertType::TpsAnomalyFast
         )
+    }
+
+    pub fn quarantines_baseline(&self) -> bool {
+        use AlertType::*;
+        matches!(
+            self.kind,
+            ModelMismatch
+                | SignatureFormat
+                | SignatureMissing
+                | ReasoningDropped
+                | HeaderShift
+                | IdPrefixShift
+                | Availability
+        ) || (self.kind == TpsAnomalyFast && self.severity == Severity::High)
     }
 }
 

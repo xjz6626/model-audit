@@ -122,7 +122,7 @@ async fn mock(req: Request, received: Received) -> Response {
     if path.ends_with("/redirect") {
         return (StatusCode::FOUND, [("location", "/front/v1/responses")]).into_response();
     }
-    let model = if path.starts_with("/front/") {
+    let model = if path.starts_with("/front/") || path.starts_with("/b/match/") {
         "gpt-6.3-astra"
     } else {
         "gpt-6-luna"
@@ -332,22 +332,40 @@ async fn telegram_webhook_dedup_and_retry() {
         .await
         .unwrap();
     assert!(result.status.success(), "{:?}", result.stderr);
+    {
+        let messages = list.lock().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].0, "/botfixture/sendMessage");
+        let body = &messages[0].1;
+        assert_eq!(body["chat_id"], "42");
+        assert_eq!(body["parse_mode"], "HTML");
+        assert!(body["text"].as_str().unwrap().contains("MODEL_MISMATCH"));
+        assert_eq!(messages[1].0, "/hook");
+        assert_eq!(messages[1].1["channelSlug"], "b");
+        assert_eq!(messages[2].1, *body);
+        assert!(
+            messages[3].1["text"]
+                .as_str()
+                .unwrap()
+                .contains("delivery test")
+        );
+    }
+    for clean in 1..=3 {
+        ask(&s.url, "/u/b/match").await.bytes().await.unwrap();
+        s.wait(3 + clean).await;
+        let incidents = s.api("incidents", None).await;
+        assert_eq!(incidents[0]["cleanStreak"], clean);
+        assert_eq!(
+            incidents[0]["state"],
+            if clean == 3 { "recovered" } else { "open" }
+        );
+    }
+    wait(6).await;
     let messages = list.lock().unwrap();
-    assert_eq!(messages.len(), 4);
-    assert_eq!(messages[0].0, "/botfixture/sendMessage");
-    let body = &messages[0].1;
-    assert_eq!(body["chat_id"], "42");
-    assert_eq!(body["parse_mode"], "HTML");
-    assert!(body["text"].as_str().unwrap().contains("MODEL_MISMATCH"));
-    assert_eq!(messages[1].0, "/hook");
-    assert_eq!(messages[1].1["channelSlug"], "b");
-    assert_eq!(messages[2].1, *body);
-    assert!(
-        messages[3].1["text"]
-            .as_str()
-            .unwrap()
-            .contains("delivery test")
-    );
+    assert_eq!(messages.len(), 6);
+    assert!(messages[4].1["text"].as_str().unwrap().contains("已恢复"));
+    assert_eq!(messages[5].1["severity"], "recovery");
+    assert_eq!(messages[5].1["incidentId"], messages[1].1["incidentId"]);
 }
 
 #[tokio::test]
@@ -497,6 +515,10 @@ async fn quota_5h_7d_alert_and_recovery_end_to_end() {
 
     // 5h recovers to 0% -> 1 Chinese recovery notification
     *state.lock().unwrap() = (0.0, 25.0);
+    for _ in 0..2 {
+        s.api("quotas/check", Some(json!({}))).await;
+        assert_eq!(s.api("metrics", None).await["openIncidents"], 1);
+    }
     s.api("quotas/check", Some(json!({}))).await;
     wait_msg(2).await;
     {
@@ -505,4 +527,145 @@ async fn quota_5h_7d_alert_and_recovery_end_to_end() {
         assert!(text.contains("已恢复"), "{text}");
         assert!(text.contains("5小时配额已恢复"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn incident_priority_filters_and_audit_layers() {
+    let (up, _) = upstream().await;
+    let s = start(&up, true, false).await;
+    let db = Connection::open(s.root.path().join("data/model-audit.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO incidents(channel_slug,model,rule_id,state,severity,updated_at) VALUES
+         ('a','gpt-X_1','MODEL_MISMATCH','open','critical','2026-01-01'),
+         ('b','gpt-X_1-mini','SIGNATURE_MISSING','open','high','2026-01-02'),
+         (NULL,'gpt-X_1','TTFT_DRIFT','open','medium','2026-01-03'),
+         ('b','other','MODEL_MISMATCH','recovered','critical','2026-01-05');
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<501)
+         INSERT INTO incidents(channel_slug,model,rule_id,state,severity,updated_at)
+         SELECT 'a','other-'||x,'TPS_ANOMALY_SLOW','open','low','2026-01-04' FROM n;",
+    )
+    .unwrap();
+    let rows = s.api("incidents", None).await;
+    assert_eq!(rows.as_array().unwrap().len(), 200);
+    for (i, level) in ["critical", "high", "medium", "low"].iter().enumerate() {
+        assert_eq!(rows[i]["severity"], *level);
+        assert_eq!(rows[i]["state"], "open");
+    }
+    assert_eq!(s.api("metrics", None).await["openCriticalHigh"], 2);
+    let rows = s.api("incidents?sort=recent&limit=1&state=all", None).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["state"], "recovered");
+    let rows = s
+        .api(
+            "incidents?state=resolved&severity=critical&channel=b&rule=MODEL_MISMATCH",
+            None,
+        )
+        .await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["model"], "other");
+    let rows = s
+        .api(
+            "incidents?state=open&model=%58_1&exclude_model=MINI&sort=priority",
+            None,
+        )
+        .await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["type"], "MODEL_MISMATCH");
+    assert_eq!(
+        s.api("incidents?channel=front", None).await[0]["type"],
+        "TTFT_DRIFT"
+    );
+    assert_eq!(
+        s.api("incidents?limit=999", None)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        500
+    );
+    for query in [
+        "incidents?state=bad",
+        "incidents?severity=bad",
+        "incidents?sort=bad",
+        "incidents?limit=0",
+        "audits?dedup=1",
+        "audits?layer=x",
+    ] {
+        assert_eq!(
+            client()
+                .get(format!("{}/api/v3/{query}", s.admin))
+                .bearer_auth("local-test")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+
+    let add = |layer: &str, model: &str, id: Option<&str>| {
+        let slug = (layer == "channel").then_some("a");
+        let payload =
+            json!({"source":layer,"channelSlug":slug,"requestedModel":model,"responseId":id});
+        db.execute(
+            "INSERT INTO audits(ts,source,channel_slug,model,payload) VALUES('2026-01-01',?,?,?,?)",
+            rusqlite::params![layer, slug, model, payload.to_string()],
+        )
+        .unwrap();
+    };
+    for layer in ["channel", "front"] {
+        add(layer, "gpt-6", Some("resp_one"));
+        add(layer, "gpt-6", Some(""));
+        add(layer, "gpt-6", None);
+    }
+    add("front", "gpt-6", Some("resp_two"));
+    add("channel", "gpt-6", Some("resp_two"));
+    add("front", "other", Some("resp_single"));
+    add("front", "other", Some("resp_single"));
+    let raw = s.api("audits", None).await;
+    assert_eq!(raw.as_array().unwrap().len(), 10);
+    assert_eq!(raw, s.api("audits?dedup=false&layer=all", None).await);
+    assert_eq!(
+        s.api("audits?dedup=true", None)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    let rows = s.api("audits?model=GPT&dedup=true", None).await;
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["responseId"], "resp_two");
+    for id in ["resp_one", "resp_two"] {
+        let pair = rows.iter().find(|v| v["responseId"] == id).unwrap();
+        assert_eq!(pair["source"], "channel");
+        assert_eq!(pair["channelSlug"], "a");
+        assert_eq!(pair["pairedLayer"], "front");
+        assert_eq!(pair["layers"], json!(["channel", "front"]));
+    }
+    for (query, n) in [
+        ("layer=channel", 4),
+        ("layer=front", 6),
+        ("channel=a", 4),
+        ("channel=front", 6),
+    ] {
+        let rows = s.api(&format!("audits?dedup=true&{query}"), None).await;
+        assert_eq!(rows.as_array().unwrap().len(), n);
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["layers"].as_array().unwrap().len() == 1)
+        );
+    }
+    add("channel", "old", Some("resp_boundary"));
+    for _ in 0..201 {
+        add("front", "other", None);
+    }
+    add("front", "old", Some("resp_boundary"));
+    let rows = s.api("audits?dedup=true", None).await;
+    assert_eq!(rows[0]["source"], "channel");
+    assert_eq!(rows[0]["responseId"], "resp_boundary");
+    assert_eq!(rows.as_array().unwrap().len(), 100);
 }

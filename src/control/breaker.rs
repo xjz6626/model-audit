@@ -249,7 +249,7 @@ fn record(
     notify::enqueue(
         &tx,
         &cfg.notifications,
-        tx.last_insert_rowid(),
+        None,
         Severity::High,
         &alert.to_string(),
         Utc::now().timestamp(),

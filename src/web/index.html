@@ -22,7 +22,29 @@
 <div class="bar"><h1></h1><select aria-label="选择渠道" hidden></select></div>
 <form hidden><label>管理员令牌 <input type="password" required autocomplete="current-password"></label><button>连接</button></form>
 <p id="error" role="alert"></p>
+<form id="incident-filters" class="controls filters" hidden>
+  <label>状态<select name="state"><option value="all">全部状态</option><option value="open">告警中</option><option value="resolved">已恢复</option></select></label>
+  <label>级别<select name="severity"><option value="">全部级别</option><option value="critical">严重</option><option value="high">高危</option><option value="medium">中危</option><option value="low">低危</option></select></label>
+  <label>渠道<select name="channel"><option value="">全部渠道</option></select></label>
+  <label class="wide">告警规则<select name="rule"><option value="">全部规则</option></select></label>
+  <label>模型包含<input name="model" placeholder="任意模型"></label>
+  <label>排除模型<input name="exclude_model" placeholder="输入关键词"></label>
+  <label>排序<select name="sort"><option value="priority">优先级</option><option value="recent">最近更新</option></select></label>
+  <button type="submit" class="primary">筛选</button>
+  <button type="reset">重置</button>
+</form>
 <div id="view"></div>
+<section id="recent-audits" hidden>
+  <h2>最近请求</h2>
+  <form id="audit-filters" class="controls filters">
+    <label>请求模型<input name="model" placeholder="输入模型关键词"></label>
+    <label>请求层级<select name="layer"><option value="all">全部</option><option value="channel">仅下游渠道</option><option value="front">仅入口</option></select></label>
+    <label class="lock"><input name="dedup" type="checkbox" checked> 合并相同响应 ID</label>
+    <button type="submit" class="primary">筛选</button>
+    <button type="reset">重置</button>
+  </form>
+  <div id="audit-results"></div>
+</section>
 </main>
 <template id="standalone-template">
 <section class="mode">

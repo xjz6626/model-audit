@@ -14,6 +14,7 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -168,28 +169,170 @@ pub fn metrics(db: &Connection, dropped: Option<u64>) -> Result<Value> {
     let sql = "SELECT json_object(
          'audits',(SELECT count(*) FROM audits),
          'openIncidents',(SELECT count(*) FROM incidents WHERE state='open'),
+         'openCriticalHigh',(SELECT count(*) FROM incidents WHERE state='open' AND severity IN ('critical','high')),
          'pending',(SELECT count(*) FROM notification_outbox WHERE sent_at IS NULL),
          'failures',(SELECT count(*) FROM audits WHERE error_schema IS NOT NULL))";
     let mut data = storage::values(db, sql, [])?.pop().unwrap();
     data["audit_dropped_total"] = json!(dropped);
     Ok(data)
 }
+#[derive(Default)]
+struct Filters(HashMap<String, String>);
+
+impl Filters {
+    fn parse(uri: &Uri) -> Result<Self> {
+        let url = reqwest::Url::parse(&format!("http://localhost{uri}"))?;
+        Ok(Self(
+            url.query_pairs()
+                .into_owned()
+                .filter(|(_, v)| !v.is_empty())
+                .collect(),
+        ))
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+}
+
 pub fn incidents(db: &Connection) -> Result<Value> {
-    Ok(json!(storage::values(
+    filtered_incidents(db, &Filters::default())
+}
+
+fn filtered_incidents(db: &Connection, q: &Filters) -> Result<Value> {
+    let state = match q.get("state").unwrap_or("all") {
+        "open" => Some("open"),
+        "resolved" => Some("recovered"),
+        "all" => None,
+        _ => anyhow::bail!("invalid incident state"),
+    };
+    let severity = q.get("severity");
+    ensure!(
+        matches!(
+            severity,
+            None | Some("critical" | "high" | "medium" | "low")
+        ),
+        "invalid severity"
+    );
+    let priority = match q.get("sort").unwrap_or("priority") {
+        "priority" => true,
+        "recent" => false,
+        _ => anyhow::bail!("invalid incident sort"),
+    };
+    let limit = q.get("limit").unwrap_or("200").parse::<usize>()?.min(500);
+    ensure!(limit > 0, "limit must be positive");
+    Ok(Value::Array(storage::values(
         db,
-        "SELECT json_object('id',id,'channelSlug',channel_slug,'model',model,'type',rule_id,'state',state,'severity',severity,'ts',updated_at,'occurrences',occurrences,'acked',acked,'message',message) FROM incidents ORDER BY updated_at DESC LIMIT 200",
-        []
+        "SELECT json_object('id',id,'channelSlug',channel_slug,'model',model,'type',rule_id,
+           'state',state,'severity',severity,'ts',updated_at,'occurrences',occurrences,
+           'acked',acked,'message',message,'cleanStreak',clean_streak)
+         FROM incidents
+         WHERE (?1 IS NULL OR state=?1) AND (?2 IS NULL OR severity=?2)
+           AND (?3 IS NULL OR coalesce(channel_slug,'front')=?3)
+           AND (?4 IS NULL OR instr(lower(model),lower(?4))>0)
+           AND (?5 IS NULL OR instr(lower(model),lower(?5))=0)
+           AND (?6 IS NULL OR rule_id=?6)
+         ORDER BY CASE WHEN ?7 THEN state='open' END DESC,
+           CASE WHEN ?7 THEN CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3
+               WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END END DESC,
+           updated_at DESC,id DESC LIMIT ?8",
+        params![
+            state,
+            severity,
+            q.get("channel"),
+            q.get("model"),
+            q.get("exclude_model"),
+            q.get("rule"),
+            priority,
+            limit
+        ],
     )?))
 }
+
+fn audits(db: &Connection, q: &Filters) -> Result<Value> {
+    let layer = match q.get("layer").unwrap_or("all") {
+        "all" => None,
+        "front" | "channel" => q.get("layer"),
+        _ => anyhow::bail!("invalid audit layer"),
+    };
+    let channel = q.get("channel");
+    let model = q.get("model");
+    let dedup = q.get("dedup").unwrap_or("false").parse::<bool>()?;
+    let mut recent = db.prepare(
+        "SELECT id,source,payload FROM audits
+         WHERE (?1 IS NULL OR (coalesce(channel_slug,'front')=?1 AND source!='legacy'))
+           AND (?2 IS NULL OR instr(lower(model),lower(?2))>0
+              OR instr(lower(json_extract(payload,'$.requestedModel')),lower(?2))>0)
+           AND (?3 IS NULL OR source=?3)
+         ORDER BY id DESC LIMIT ?4",
+    )?;
+    let merge = dedup && layer.is_none() && channel.is_none();
+    // Each logical request consumes at most two rows. Look up the older half
+    // by index even when it falls outside the recent list.
+    let mut rows = recent.query(params![
+        channel,
+        model,
+        layer,
+        if merge { 200 } else { 100 }
+    ])?;
+    let mut other = db.prepare(
+        "SELECT id,payload FROM audits WHERE json_extract(payload,'$.responseId')=?1
+         AND source=?2 AND id<?3 AND (?4 IS NULL OR instr(lower(model),lower(?4))>0
+              OR instr(lower(json_extract(payload,'$.requestedModel')),lower(?4))>0)
+         ORDER BY id DESC",
+    )?;
+    let mut paired = HashSet::new();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        if paired.contains(&id) {
+            continue;
+        }
+        let source: String = row.get(1)?;
+        let mut audit: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        if dedup {
+            audit["layers"] = json!([source]);
+        }
+        if merge
+            && matches!(source.as_str(), "front" | "channel")
+            && let Some(response_id) = audit["responseId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        {
+            let opposite = if source == "front" {
+                "channel"
+            } else {
+                "front"
+            };
+            let mut matches = other.query(params![response_id, opposite, id, model])?;
+            while let Some(pair) = matches.next()? {
+                if !paired.insert(pair.get::<_, i64>(0)?) {
+                    continue;
+                }
+                if source == "front" {
+                    audit = serde_json::from_str(&pair.get::<_, String>(1)?)?;
+                }
+                audit["pairedLayer"] = json!("front");
+                audit["layers"] = json!(["channel", "front"]);
+                break;
+            }
+        }
+        result.push(audit);
+        if result.len() == 100 {
+            break;
+        }
+    }
+    Ok(Value::Array(result))
+}
+
 fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Value>> {
     let Some(route) = uri.path().strip_prefix("/api/v3/") else {
         return Ok(None);
     };
     let mut db = storage::open()?;
     let parts = route.split('/').collect::<Vec<_>>();
-    let slug = uri
-        .query()
-        .and_then(|s| s.split('&').find_map(|p| p.strip_prefix("channel=")));
+    let filters = Filters::parse(uri)?;
+    let slug = filters.get("channel");
     let v = match (method.as_str(), parts.as_slice()) {
         ("GET", ["breakers"]) => breaker::status(&db, &admin.cfg, slug)?,
         ("GET", ["control-log"]) => storage::control_log(&db)?,
@@ -240,7 +383,7 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         )?),
         ("GET", ["probes", id]) => return scheduler::detail(&db, id.parse()?),
         ("POST", ["probes", id, "cancel"]) => return scheduler::cancel(&mut db, id.parse()?),
-        ("GET", ["gallery"]) => gallery(&db, uri)?,
+        ("GET", ["gallery"]) => gallery(&db, &filters)?,
         ("GET", ["health"]) => {
             json!({"ok":true,"version":env!("CARGO_PKG_VERSION"),"channels":channels(&db,&admin.cfg)?})
         }
@@ -257,18 +400,14 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             )?)
         }
         ("GET", ["metrics"]) => metrics(&db, Some(admin.dropped.load(Ordering::Relaxed)))?,
-        ("GET", ["audits"]) => json!(storage::values(
-            &db,
-            "SELECT payload FROM audits WHERE (?1 IS NULL OR (coalesce(channel_slug,'front')=?1 AND source!='legacy')) ORDER BY id DESC LIMIT 100",
-            [slug]
-        )?),
+        ("GET", ["audits"]) => audits(&db, &filters)?,
         ("GET", ["baselines"]) => storage::baselines(&db)?,
         ("POST", ["baselines", "freeze"]) => {
             let v: Value = serde_json::from_slice(body)?;
             storage::freeze(&mut db, v["bucket"].as_str().context("bucket required")?)?
         }
         ("POST", ["baselines", id, "activate"]) => storage::activate(&mut db, id.parse()?)?,
-        ("GET", ["incidents"]) => incidents(&db)?,
+        ("GET", ["incidents"]) => filtered_incidents(&db, &filters)?,
         ("POST", ["incidents", id, "ack"]) => {
             let id = id.parse::<i64>()?;
             if db.execute("UPDATE incidents SET acked=1 WHERE id=?", params![id])? == 0 {
@@ -281,12 +420,7 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
     Ok(Some(v))
 }
 
-fn gallery(db: &Connection, uri: &Uri) -> Result<Value> {
-    let url = reqwest::Url::parse(&format!("http://localhost{uri}"))?;
-    let filter = |name: &str| {
-        url.query_pairs()
-            .find_map(|(k, v)| (k == name && !v.is_empty()).then(|| v.into_owned()))
-    };
+fn gallery(db: &Connection, filters: &Filters) -> Result<Value> {
     let rows=storage::values(db,"SELECT json_object('runId',r.id,'channel',r.channel_slug,'ts',r.ts,
     'model',json_extract(r.payload,'$.model'),'seed',json_extract(r.payload,'$.seedText'),
     'artifactId',a.id,'score',json_extract(g.value,'$.score'),'breakdown',json_extract(g.value,'$.details.breakdown'),
@@ -295,7 +429,7 @@ fn gallery(db: &Connection, uri: &Uri) -> Result<Value> {
     WHERE r.source='active' AND json_extract(g.value,'$.probe')='pelican'
       AND (?1 IS NULL OR r.channel_slug=?1) AND (?2 IS NULL OR json_extract(r.payload,'$.model')=?2)
       AND (?3 IS NULL OR json_extract(r.payload,'$.seedText')=?3) AND (?4 IS NULL OR substr(r.ts,1,10)=?4)
-    ORDER BY r.id DESC LIMIT 100",params![filter("channel"),filter("model"),filter("seed"),filter("date")])?;
+    ORDER BY r.id DESC LIMIT 100",params![filters.get("channel"),filters.get("model"),filters.get("seed"),filters.get("date")])?;
     Ok(json!(rows))
 }
 fn preview(id: i64) -> Result<Option<Vec<u8>>> {

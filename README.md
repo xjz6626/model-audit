@@ -13,6 +13,8 @@ cargo build --release --locked
 ./target/release/model-audit serve
 ```
 
+构建后可用 Node.js 24+ 和 Firefox 运行 `node tests/web.mjs`，检查筛选重置和探针估算。
+
 省略子命令也会启动代理。所有命令均以**当前工作目录**为根目录。已有部署保留原来的 `data/` 和 `.env`，在同一目录运行新二进制即可读取原有数据。缺少 `data/config.json` 时，程序从编译时嵌入的 [config.example.json](config.example.json) 创建配置。允许只覆盖部分字段，包括 `defaults` 和 `anomaly` 下的单个字段。修改监听地址、上游或保留期后重启服务。
 
 ### 指定目标和交叉编译
@@ -130,14 +132,16 @@ Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers
 }
 ```
 
-Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。每个事件恢复时只入队一次。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。Telegram 告警通知与 Web 管理面板默认使用中文展示。
+Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。同一事件连续 3 次有效观测正常后恢复，规则再次触发时清零计数。仅向已成功收到该事件告警的目标发送恢复通知，按目标、渠道、模型和规则去重 30 分钟。事件恢复时取消所有待发和待重试的告警。若发送过程中事件已恢复，投递成功后会补发恢复通知。投递回执随事件保留，不受发件箱清理或配额名称变化影响。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。Telegram 告警通知与 Web 管理面板默认使用中文展示。
+
+回执和去重记录按 Telegram 聊天 ID 或 Webhook URL 的哈希值区分收件人。更改目标后，旧目标的待发消息不会转发给新目标。旧版数据库只记录通知方式，升级时按当时的配置绑定一次收件人。
 
 ## 5h / 7d 配额监控告警
 
 支持定时轮询 Magpie 网关的 `GET /v1/magpie/quotas`（默认 `http://127.0.0.1:3425/v1/magpie/quotas`），监测各订阅账号的 5 小时（5h）与 7 天（7d）窗口使用率：
 
 - 当 5h 或 7d 窗口使用率达到 `thresholdPercent`（默认 `90.0`）时，记录告警事件并立即通过 Telegram/Webhook 推送一次中文告警（同一高占用周期内不会重复刷屏）。
-- 当该窗口恢复（使用率降至 `recoverPercent` 默认 `85.0` 或更低，或重置时间推进且低于阈值）时，自动标记恢复并推送一次中文恢复通知。
+- 当该窗口连续 3 次有效检测满足恢复条件（使用率降至 `recoverPercent` 默认 `85.0` 或更低，或重置时间晚于最近一次达到告警阈值时记录的重置时间且使用率低于告警阈值）时，自动标记恢复，按上述通知规则发送恢复消息。
 - 启用时要求 `0 ≤ recoverPercent < thresholdPercent ≤ 100`，`pollSeconds` 为 5–3600 秒。`providers` 为空时监控全部服务商，非空时忽略大小写匹配。单次响应上限为 1 MiB。
 - 同一账号同类窗口取本次快照最高使用率。账号下线、窗口缺失或返回错误时保留上次状态并标为过期，不触发恢复。连续无法获取快照超过两次轮询间隔加 15 秒也标为过期。取消监控的服务商隐藏，重新启用时沿用原告警状态。
 - Web 管理面板总览页实时展示各窗口使用进度、重置时间与告警状态，并提供「立即检测」按钮（管理 API：`GET /api/v3/quotas`、`POST /api/v3/quotas/check`）。
@@ -177,13 +181,16 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 
 ## 检测与评分
 
-从 `baseline list` 复制实际的 `bucket`。每个桶按渠道、规范模型、协议、推理强度、流式标志、输入规模、来源分组。短窗口保留 20 个正常完成样本。首次冻结后自动激活第一版。后续冻结创建独立版本，需手动激活。单 ID 的 diff 对比当前短窗口，双 ID 比较两个版本。
+从 `baseline list` 复制实际的 `bucket`。每个桶按渠道、规范模型、协议、推理强度、流式标志、输入规模、来源分组。短窗口按 `anomaly.maxWindowSamples` 保留样本（默认 50，限制在 10 至 200）。TPS 偏快或偏慢、TTFT 漂移和 SSE 节奏变化分别连续命中 3 次才告警。短暂抖动和一般性能告警仍参与滚动更新。模型不匹配、签名异常、推理缺失、响应头指纹或 ID 前缀变化、可用性异常和高危 TPS 偏快的样本从首次命中起就不进入窗口。首次冻结后自动激活第一版。后续冻结创建独立版本，需手动激活。单 ID 的 diff 对比当前短窗口，双 ID 比较两个版本。
 
 - 身份解析区分厂商、家族、版本、档位、快照和上下文。被动检测与 lmfpd 共用解析器。核验缺少置信度或置信度低于 60% 时记录 Inconclusive。启用 tokenizer 后，分词器不一致也参与判定。
 - 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
 - 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
 管理页面包含 Overview、Channels、Trends、Alerts、Baselines、Probes、Gallery 和 Control。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+
+- `GET /api/v3/incidents` 支持 `state=open|resolved|all`、`severity=critical|high|medium|low`、`channel`、`rule`、`model`、`exclude_model`、`sort=priority|recent` 和 `limit`（默认 200，最多 500）。默认优先展示未恢复事件，再按级别和最近更新时间降序排列。`resolved` 对应返回值 `recovered`。
+- `GET /api/v3/audits` 支持 `channel`、`model`、`layer=all|channel|front` 和 `dedup=true|false`。模型按子串匹配。API 默认不合并，总览默认合并。跨层查询按非空 `responseId` 配对，保留下游记录并附加 `layers` 和 `pairedLayer`，最多返回 100 条。
 
 ## 七种主动探针与 Pelican SVG Gallery
 

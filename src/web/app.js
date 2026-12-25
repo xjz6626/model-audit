@@ -46,7 +46,9 @@ const ruleZh = {
   PROBE_FIDELITY:'探针：工具保真度异常',
   PROBE_BILLING:'探针：计费用量异常',
   QUOTA_5H_HIGH:'5小时配额告警',
-  QUOTA_7D_HIGH:'7天配额告警',
+  QUOTA_7D_HIGH:'7天配额告警'
+}
+const actionZh = {
   OPEN:'熔断开启',
   REOPEN:'熔断重开',
   HALF_OPEN:'半开探测',
@@ -77,7 +79,7 @@ const raw = html => ({[markup]: html})
 const cell = v => v && typeof v === 'object' && markup in v ? v[markup] : esc(v)
 const time = ts => ts && Number.isFinite(new Date(ts).getTime()) ? new Date(ts).toLocaleString('zh-CN', {hour12:false}) : '—'
 const action = (label, i) => '<button data-index="'+i+'">'+label+'</button>'
-const fmtRule = r => ruleZh[r] ? ruleZh[r]+' ('+r+')' : (r || '—')
+const fmtRule = (r,labels=ruleZh) => labels[r] ? labels[r]+' ('+r+')' : (r || '—')
 const fmtHealth = s => healthZh[s] || s || '暂无样本'
 const fmtChannel = slug => slug === 'front' || !slug ? '主入口 (front)' : slug
 
@@ -106,6 +108,8 @@ async function api(path, data) {
   if (res.status === 401) {
     $('form').hidden = false
     view.replaceChildren()
+    $('#recent-audits').hidden = $('#incident-filters').hidden = true
+    $('#audit-results').replaceChildren()
     throw Error('请输入有效的管理员令牌以加载审计数据。')
   }
   if (!res.ok) throw Error((path==='quotas/check'?'配额检测失败，请检查 Magpie 服务及响应格式':'管理接口请求失败')+'（HTTP '+res.status+'）')
@@ -116,7 +120,7 @@ function table(title, headings, rows, empty, buttons, headExtra, wrapCols = []) 
   const head = headings.map(x=>'<th>'+esc(x)+'</th>').join('')
   const body = rows.map((row,i)=>'<tr>'+row.map((x,ci)=>'<td'+(wrapCols.includes(ci)?' class="wrap-cell"':'')+'>'+cell(x)+'</td>').join('')+
     (buttons?'<td>'+buttons(i)+'</td>':'')+'</tr>').join('')
-  const header = headExtra ? '<div class="sec-head"><h2>'+esc(title)+'</h2>'+headExtra+'</div>' : '<h2>'+esc(title)+'</h2>'
+  const header = !title ? '' : headExtra ? '<div class="sec-head"><h2>'+esc(title)+'</h2>'+headExtra+'</div>' : '<h2>'+esc(title)+'</h2>'
   return '<section>'+header+(rows.length?'<table><thead><tr>'+head+
     (buttons?'<th>操作</th>':'')+'</tr></thead><tbody>'+body+'</tbody></table>':'<p>'+esc(empty)+'</p>')+'</section>'
 }
@@ -183,12 +187,50 @@ const channelTable = channels => table('渠道健康状态',['渠道','最近模
   '暂无渠道数据。')
 const bucket = s => {const [channel,...parts]=JSON.parse(s);return [channel||'front',...parts].join(' · ')}
 
+const incidentFilters = $('#incident-filters'), auditFilters = $('#audit-filters')
+const recentAudits = $('#recent-audits')
+for (const rule of Object.keys(ruleZh)) {
+  incidentFilters.elements.rule.add(new Option(fmtRule(rule),rule))
+}
+function filterQuery(form) {
+  const params = new URLSearchParams()
+  for (const [key,value] of new FormData(form)) {
+    if (value.trim()) params.set(key,value.trim())
+  }
+  if (form===auditFilters) params.set('dedup',String(form.elements.dedup.checked))
+  return params
+}
+function severityBadge(severity) {
+  const color = severity==='critical'?'badge-danger':severity==='high'?'badge-warn':''
+  return raw('<span class="badge '+color+'">'+esc(severityZh[severity]||severity)+'</span>')
+}
+function attention(metrics, incidents) {
+  const n = metrics.openCriticalHigh
+  const title = '<div class="sec-head"><h2>未恢复的严重 / 高危告警 <b>'+esc(n)+'</b></h2><a href="#Alerts">查看全部告警 →</a></div>'
+  const rows = incidents.filter(a=>['critical','high'].includes(a.severity))
+  const list = rows.length ? table('', ['级别','渠道','模型 / 账号','告警规则','最近更新'],
+    rows.map(a=>[severityBadge(a.severity),fmtChannel(a.channelSlug),a.model,fmtRule(a.type),time(a.ts)])) : ''
+  return '<section class="attention '+(n?'urgent':'')+'">'+title+list+'</section>'
+}
+function auditTable(audits) {
+  const layers = {channel:'下游',front:'入口',legacy:'历史',probe:'探针'}
+  const badges = a => raw((a.layers||[a.source]).map(layer =>
+    '<span class="badge '+(layer==='channel'?'badge-ok':'')+'">'+esc(layers[layer]||layer)+'</span>').join(' '))
+  const responseId = id => id ? raw('<code title="'+esc(id)+'">'+esc(id.length>18?id.slice(0,10)+'…'+id.slice(-6):id)+'</code>') : '—'
+  return table('', ['时间','层级','渠道','请求模型','返回模型','响应 ID','HTTP','首字延迟 (ms)','结果'],
+    audits.slice(0,12).map(a=>[time(a.ts),badges(a),fmtChannel(a.channelSlug||a.source),a.requestedModel,a.returnedModel,
+      responseId(a.responseId),a.status,a.ttftAnyMs,reasonZh[a.terminationReason]||a.terminationReason]),
+    '暂无符合条件的请求。')
+}
+
 async function refresh() {
   const id = ++generation
   const tab = tabs.find(t=>t===location.hash.slice(1))||tabs[0]
   $('h1').textContent = tabLabels[tab]
   $('nav').innerHTML = tabs.map(t=>'<a href="#'+t+'" '+(tab===t?'aria-current="page"':'')+'>'+tabLabels[t]+'</a>').join('')
   select.hidden = tab!=='Trends'
+  incidentFilters.hidden = tab!=='Alerts' || !$('form').hidden
+  recentAudits.hidden = tab!=='Overview' || !$('form').hidden
   view.onclick=null
   if(tab==='Probes'||tab==='Gallery'){
     await activeTab(tab,id)
@@ -196,13 +238,16 @@ async function refresh() {
   }
   let html='', perform
   if (tab==='Overview') {
-    const [metrics,channels,audits,quotas]=await Promise.all(['metrics','channels','audits','quotas'].map(p=>api(p)))
-    html = '<div class="cards">'+[['审计记录',metrics.audits],['未恢复告警',metrics.openIncidents],['待发送通知',metrics.pending],['丢弃审计数',metrics.audit_dropped_total]]
+    const [metrics,channels,audits,quotas,top]=await Promise.all([
+      'metrics','channels','audits?'+filterQuery(auditFilters),'quotas','incidents?state=open&sort=priority&limit=5'
+    ].map(p=>api(p)))
+    if(id!==generation)return
+    html = attention(metrics,top)
+    html += '<div class="cards">'+[['审计记录',metrics.audits],['未恢复告警',metrics.openIncidents],['待发送通知',metrics.pending],['丢弃审计数',metrics.audit_dropped_total]]
       .map(([label,n])=>'<article>'+label+'<b>'+esc(n.toLocaleString())+'</b></article>').join('')+'</div>'
     html += quotaSection(quotas) + channelTable(channels)
-    html += table('最近请求',['时间','渠道','请求模型','返回模型','HTTP','首字延迟 (ms)','结果'],
-      audits.slice(0,12).map(a=>[time(a.ts),fmtChannel(a.channelSlug||a.source),a.requestedModel,a.returnedModel,a.status,a.ttftAnyMs,reasonZh[a.terminationReason]||a.terminationReason]),
-      '暂无审计记录，请通过代理发起模型请求。')
+    $('#audit-results').innerHTML = auditTable(audits)
+    recentAudits.hidden = false
   } else if (tab==='Channels') {
     const channels=await api('channels')
     html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道'],
@@ -216,14 +261,20 @@ async function refresh() {
     const dims=['identity','reasoning','fidelity','billing','cache','performance']
     html+=table('各维度评分',['时间',...dims.map(k=>dimZh[k])],scores.slice(0,20).map(s=>[time(s.ts),...dims.map(k=>s.dimensions[k])]),'暂无评分记录。')
   } else if (tab==='Alerts') {
-    const incidents=await api('incidents')
+    const [incidents,channels]=await Promise.all([api('incidents?'+filterQuery(incidentFilters)),api('channels')])
+    if(id!==generation)return
+    const channel = incidentFilters.elements.channel
+    if(channel.options.length===1) {
+      for(const c of channels)channel.add(new Option(fmtChannel(c.slug),c.slug))
+    }
+    incidentFilters.hidden = false
     html=table('告警事件',['最近更新','渠道','模型 / 账号','告警规则','级别','详情','次数','状态'],
       incidents.map(a=>[
         time(a.ts),
         fmtChannel(a.channelSlug),
         a.model,
         fmtRule(a.type),
-        severityZh[a.severity]||a.severity,
+        severityBadge(a.severity),
         a.message||'—',
         a.occurrences,
         stateZh[a.state]||a.state
@@ -236,7 +287,7 @@ async function refresh() {
     perform=i=>api('incidents/'+incidents[i].id+'/ack',{})
   } else if (tab==='Baselines') {
     const {live,golden}=await api('baselines')
-    html=table('实时滑动窗口',['分组桶','样本数','中位 TPS','中位 TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'等待正常且无告警的完成样本。',i=>action('冻结基线',i))
+    html=table('实时滑动窗口',['分组桶','样本数','中位 TPS','中位 TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'等待符合基线条件的完成样本。',i=>action('冻结基线',i))
     html+=table('黄金基线版本',['分组桶','版本','冻结时间'],golden.map(g=>[bucket(g.bucket),g.version,time(g.ts)]),'冻结一个实时窗口即可创建首个黄金基线版本。',i=>golden[i].active?'生效中':action('激活',live.length+i))
     perform=i=>i<live.length?api('baselines/freeze',{bucket:live[i].bucket}):api('baselines/'+golden[i-live.length].id+'/activate',{})
   } else if (tab==='Control') {
@@ -252,7 +303,7 @@ async function refresh() {
       '未配置命名渠道。',i=>!newApiEnabled||!channels[i].newApiChannelId?'—':
         action('模拟',i)+(channels[i].original?' '+action('恢复',i+channels.length):''))
     html+=table('控制操作日志',['时间','渠道','动作','状态','原因','未覆盖分组 / 模型'],
-      log.map(a=>[time(a.ts),a.channelSlug,fmtRule(a.action),breakerStateZh[a.state]||a.state,controlReason(a.reason),a.details.uncovered?.map(p=>p.join(' / ')).join(', ')]),'暂无控制操作记录。')
+      log.map(a=>[time(a.ts),a.channelSlug,fmtRule(a.action,actionZh),breakerStateZh[a.state]||a.state,controlReason(a.reason),a.details.uncovered?.map(p=>p.join(' / ')).join(', ')]),'暂无控制操作记录。')
     perform=async i=>{
       const restore=i>=channels.length,c=channels[i%channels.length]
       const path='breakers/'+c.slug+'/'
@@ -269,6 +320,10 @@ async function refresh() {
   if(id!==generation)return
   view.innerHTML=html
   view.onclick=async e=>{
+    if(e.target.closest('.attention a[href="#Alerts"]')){
+      incidentFilters.reset()
+      return
+    }
     if(e.target.dataset.quotaCheck){
       e.target.disabled=true
       controlling=true
@@ -292,6 +347,11 @@ function synced(){
 function fail(e){$('#error').textContent=e instanceof TypeError?'连接失败，请检查网络或服务状态。':e.message;$('#sync').textContent='同步失败'}
 const load=()=>refresh().catch(fail)
 $('form').onsubmit=e=>{e.preventDefault();token=$('input').value;$('input').value='';load()}
+for(const form of [incidentFilters,auditFilters]) {
+  form.onsubmit=e=>{e.preventDefault();load()}
+  form.onchange=e=>{if(e.target.matches('select,[type=checkbox]'))load()}
+  form.onreset=()=>{if(!form.hidden)setTimeout(load,0)}
+}
 $('#refresh').onclick=select.onchange=window.onhashchange=load
 setInterval(()=>{
   if(document.hidden || controlling || !$('form').hidden)return
@@ -331,7 +391,7 @@ async function activeTab(tab,id){
         (['pelican','suite'].includes(body.probe)?(body.seed?' · 变体种子 SVG':' · 标准题 SVG'):'')
       $('#run').disabled=false
     }
-    $('.controls').oninput=()=>estimate().catch(fail)
+    view.querySelector('.controls').oninput=()=>estimate().catch(fail)
     $('#run').onclick=async e=>{
       e.target.disabled=true
       try{
