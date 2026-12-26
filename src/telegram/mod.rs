@@ -326,7 +326,7 @@ impl Bot {
     }
     // Leaves only the chats worth retrying in `pending`.
     async fn menu(&self, pending: &mut Vec<i64>) -> std::result::Result<(), Failure> {
-        let commands = commands::menu(&self.tg().commands);
+        let commands = commands::menu(&self.cfg);
         let mut failed = None;
         for id in std::mem::take(pending) {
             match self.register(id, &commands).await {

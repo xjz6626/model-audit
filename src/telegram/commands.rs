@@ -1,13 +1,15 @@
 use super::{store::Reply, *};
 use crate::{
     config,
+    control::newapi,
     probes::{ProbeRunner, Request},
     quota, scheduler,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{fmt::Write, sync::OnceLock};
-const MENU: [(&str, &str); 6] = [
+const MENU: [(&str, &str); 7] = [
     ("quota", "查看或刷新 5h / 7d 配额"),
+    ("usage", "New API 用量花费与渠道"),
     ("status", "系统状态与剩余预算"),
     ("verify", "一键快速 FPD 核验"),
     ("probe", "引导选择渠道与探针"),
@@ -17,6 +19,7 @@ const MENU: [(&str, &str); 6] = [
 pub(super) fn expand(s: &str) -> &str {
     match s {
         "q" => "quota",
+        "u" => "usage",
         "s" => "status",
         "v" => "verify",
         "p" => "probe",
@@ -37,9 +40,11 @@ pub(super) fn decode(c: &Settings, data: &str) -> Option<Vec<String>> {
             .map(String::as_str)
     };
     let words = match parts[..] {
-        [k @ ("q" | "s" | "v" | "p" | "r")] => vec![expand(k)],
+        [k @ ("q" | "u" | "s" | "v" | "p" | "r")] => vec![expand(k)],
         ["q", "r"] => vec!["quota", "refresh"],
         ["q", k @ ("5h" | "7d")] => vec!["quota", k],
+        ["u", range @ ("24h" | "7d" | "30d")] => vec!["usage", range],
+        ["ur", range @ ("24h" | "7d" | "30d")] => vec!["usage", "refresh", range],
         ["m", window, minutes] => vec!["silence", window, minutes],
         ["v", i] => vec!["verify", channel(i)?],
         ["p", i] => vec!["probe", channel(i)?],
@@ -62,10 +67,12 @@ fn quick_fpd(c: &Settings) -> bool {
         && c.allowed_probes.contains(&Kind::Fpd)
         && c.allowed_tiers.contains(&Tier::Quick)
 }
-pub(super) fn menu(c: &Settings) -> Value {
+pub(super) fn menu(cfg: &ServerConfig) -> Value {
+    let c = &cfg.notifications.telegram.commands;
     Value::Array(
         MENU.iter()
             .filter(|(k, _)| match *k {
+                "usage" => cfg.new_api.enabled,
                 "probe" | "runs" => c.allow_probes,
                 "verify" => quick_fpd(c),
                 _ => true,
@@ -252,6 +259,78 @@ pub(super) fn render_quota(q: &Value, kind: Option<&str>, channel: Option<&str>)
     );
     text
 }
+fn compact(v: &Value) -> String {
+    let n = v.as_f64().unwrap_or_default();
+    for (size, unit) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
+        if n >= size {
+            return format!("{:.2}{unit}", n / size);
+        }
+    }
+    n.to_string()
+}
+pub(super) fn render_usage(v: &Value) -> Reply {
+    let range = v["range"].as_str().unwrap_or("24h");
+    if let Some(e) = v["error"].as_str() {
+        return Reply::buttons(
+            format!("New API 查询失败：{e}"),
+            json!([[button("🔄 重试", format!("ur:{range}"))]]),
+        );
+    }
+    let usd = |v: &Value| format!("${:.2}", v.as_f64().unwrap_or_default());
+    let (account, total) = (&v["account"], &v["summary"]);
+    let mut text = format!(
+        "New API 用量（{range}）· 北京时间 {}\n余额 {} · 累计 {}\n今日 {} · 周期 {} · {} 次 · {} tok（缓存 {}）· {} RPM",
+        short_time(&v["fetchedAt"]),
+        usd(&account["balanceUsd"]),
+        usd(&account["usedUsd"]),
+        usd(&total["todayCostUsd"]),
+        usd(&total["costUsd"]),
+        total["requests"],
+        compact(&total["tokens"]),
+        compact(&total["cacheReadTokens"]),
+        total["rpm"]
+    );
+    let rows = |key: &str| v[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (models, channels) = (rows("byModel"), rows("byChannel"));
+    if !models.is_empty() {
+        text.push_str("\n\n模型花费");
+    }
+    for m in models.iter().take(5) {
+        let _ = write!(
+            text,
+            "\n• {} · {} · {}次",
+            m["model"].as_str().unwrap_or("-"),
+            usd(&m["costUsd"]),
+            m["requests"]
+        );
+    }
+    if !channels.is_empty() {
+        text.push_str("\n\n渠道花费");
+    }
+    for c in channels.iter().take(8) {
+        let flag = match c["status"].as_i64() {
+            Some(1) => "🟢",
+            Some(2) => "🟡",
+            _ => "🔴",
+        };
+        let _ = write!(
+            text,
+            "\n{flag} {} · 周期 {} · 累计 {}",
+            c["name"].as_str().unwrap_or("-"),
+            usd(&c["periodCostUsd"]),
+            usd(&c["totalUsedUsd"])
+        );
+    }
+    Reply::buttons(
+        text,
+        json!([[
+            button("24h", "u:24h"),
+            button("7d", "u:7d"),
+            button("30d", "u:30d"),
+            button("🔄 刷新", format!("ur:{range}"))
+        ]]),
+    )
+}
 fn fingerprint(db: &Connection, cfg: &ServerConfig, id: i64) -> Result<Option<String>> {
     if !cfg.quota.enabled {
         return Ok(None);
@@ -315,6 +394,10 @@ impl Context<'_> {
             button("🔄 刷新配额", "q:r"),
             button("📈 状态", "s")
         ])];
+        if self.bot.cfg.new_api.enabled {
+            text.push_str("\n/usage [24h|7d|30d] New API 用量（快捷 /u）· /usage refresh 刷新");
+            rows.push(json!([button("💰 用量花费", "u:24h")]));
+        }
         if c.allow_probes {
             text.push_str(
                 "\n/verify [渠道] 快速核验\n/probe [渠道] [探针] [档位]\n/runs [编号] · /cancel [编号]\n付费或 standard 须确认；免费 quick 直接执行\n快捷 /q /s /v /p /r",
@@ -494,6 +577,13 @@ impl Context<'_> {
                 };
                 Ok(quota_reply(&quota::list(db, cfg)?, kind, ch))
             }
+            ["usage", args @ ..] => match args {
+                [] => self.usage("24h", false),
+                ["refresh"] => self.usage("24h", true),
+                ["refresh", range] => self.usage(range, true),
+                [range] => self.usage(range, false),
+                _ => self.usage("", false),
+            },
             ["silence", window] => self.silence(window, "60"),
             ["silence", window, minutes] => self.silence(window, minutes),
             ["probe"] => Ok(self.pick_channel(false)),
@@ -538,6 +628,40 @@ impl Context<'_> {
             }
             _ => Ok(self.help()),
         }
+    }
+    fn usage(&self, range: &str, refresh: bool) -> Result<Reply> {
+        let cfg = &self.bot.cfg;
+        let id = self.bot.id;
+        if !cfg.new_api.enabled {
+            return Ok(Reply::text("New API 集成未开启"));
+        }
+        let Ok(range) = newapi::parse_range(Some(range)) else {
+            return Ok(Reply::text("用法 /usage [24h|7d|30d] 或 /usage refresh"));
+        };
+        if !refresh && let Some(v) = newapi::cached_overview(cfg, range) {
+            return Ok(render_usage(&v));
+        }
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1
+            FROM telegram_commands
+            WHERE bot_id=?
+            AND action='usage_refresh'
+            AND (state='refresh' OR created_at>unixepoch()-15))",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(Reply::text(
+                "New API 刷新进行中或处于 15 秒冷却，请稍后再试",
+            ));
+        }
+        self.db.execute(
+            "UPDATE telegram_commands
+            SET action='usage_refresh',state='refresh',scope=?
+            WHERE bot_id=?
+            AND update_id=?",
+            params![range, id, self.uid],
+        )?;
+        Ok(Reply::text("正在拉取 New API 最新用量，请稍候…"))
     }
     fn silence(&self, window: &str, minutes: &str) -> Result<Reply> {
         if let (Ok(w), Ok(m)) = (

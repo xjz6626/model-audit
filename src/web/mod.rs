@@ -1,6 +1,6 @@
 mod history;
 use crate::{
-    control::breaker,
+    control::{breaker, newapi},
     probes::{ProbeRunner, Request},
     scheduler, storage,
     types::ServerConfig,
@@ -167,9 +167,13 @@ async fn handle(
             }
         };
     }
-    let result = tokio::task::spawn_blocking(move || api(&admin, &method, &uri, &body))
-        .await
-        .unwrap_or_else(|e| Err(e.into()));
+    let result = if method == Method::GET && uri.path() == "/api/v3/newapi" {
+        newapi_overview(&admin.cfg, &uri).await.map(Some)
+    } else {
+        tokio::task::spawn_blocking(move || api(&admin, &method, &uri, &body))
+            .await
+            .unwrap_or_else(|e| Err(e.into()))
+    };
     match result {
         Ok(Some(value)) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -182,6 +186,13 @@ async fn handle(
                 .into_response()
         }
     }
+}
+
+async fn newapi_overview(cfg: &ServerConfig, uri: &Uri) -> Result<Value> {
+    let filters = Filters::parse(uri)?;
+    let range = newapi::parse_range(filters.get("range"))?;
+    let refresh = filters.get("refresh") == Some("true");
+    Ok(newapi::overview(cfg, range, refresh).await)
 }
 
 // Validation and lookup errors stay 400. Only recognizable internal faults are 5xx.
@@ -221,6 +232,22 @@ fn channel(db: &Connection, cfg: &ServerConfig, slug: &str) -> Result<Option<Val
     } else {
         return Ok(None);
     };
+    if let Some(id) = c["newApiChannelId"].as_i64()
+        && let Some(overview) = newapi::cached_overview(cfg, "24h")
+        && let Some(remote) = overview["byChannel"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+    {
+        c["newApi"] = json!({
+            "name":remote["name"],
+            "status":remote["status"],
+            "priority":remote["priority"],
+            "weight":remote["weight"],
+            "periodCostUsd":remote["periodCostUsd"],
+            "totalUsedUsd":remote["totalUsedUsd"],
+            "rpm":remote["rpm"]
+        });
+    }
     let key = (slug != "front").then_some(slug);
     c["latest"] = storage::values(
         db,

@@ -31,6 +31,9 @@ impl Drop for Server {
 }
 
 async fn start(up: &str, separate: bool, notify: bool) -> Server {
+    start_with(up, separate, notify, json!({"enabled":false})).await
+}
+async fn start_with(up: &str, separate: bool, notify: bool, new_api: Value) -> Server {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     fs::create_dir(&data).unwrap();
@@ -38,6 +41,7 @@ async fn start(up: &str, separate: bool, notify: bool) -> Server {
         "listenPort":0,"upstream":format!("{up}/front"),
         "admin":{"enabled":true,"listenPort":0,"bearerToken":"local-test","readOnlyBearerToken":"reader"},
         "downstream":{"enabled":separate,"listenPort":0},
+        "newApi":new_api,
         "channels":[
             {"slug":"a","upstream":format!("{up}/a"),"free":true,"allowedAliases":["gpt-6-luna"]},
             {"slug":"b","upstream":format!("{up}/b"),"newApiChannelId":5},
@@ -51,6 +55,7 @@ async fn start(up: &str, separate: bool, notify: bool) -> Server {
         .arg("serve")
         .current_dir(root.path())
         .env("TELEGRAM_BOT_TOKEN", "fixture")
+        .env("NEW_API_ADMIN_TOKEN", "newapi-token")
         .env("NO_PROXY", "127.0.0.1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -785,5 +790,122 @@ async fn large_sse_history_read_only_and_online_backup() {
         db.query_row("SELECT count(*) FROM audits", [], |r| r.get::<_, usize>(0))
             .unwrap(),
         1
+    );
+}
+
+#[tokio::test]
+async fn newapi_overview_disabled_and_enabled() {
+    let (up, _) = upstream().await;
+    let s = start(&up, false, false).await;
+    assert_eq!(s.api("newapi", None).await, json!({"enabled":false}));
+    assert!(s.api("channels/b", None).await.get("newApi").is_none());
+
+    let app = Router::new().fallback(|req: Request| async move {
+        assert_eq!(req.headers()["authorization"], "Bearer newapi-token");
+        assert_eq!(req.headers()["new-api-user"], "42");
+        let query = req.uri().query().unwrap_or_default();
+        let now = chrono::Utc::now().timestamp();
+        let data = match req.uri().path() {
+            "/api/status" => json!({"version":"v1.2.3","quota_per_unit":500000.0}),
+            "/api/user/self" => json!({"id":42,"username":"root","quota":5000000,
+                "used_quota":2500000,"request_count":12,"access_token":"user-secret"}),
+            "/api/channel/" => json!({"total":2,"page":1,"items":[
+                {"id":6,"name":"spare","key":"channel-secret","type":1,"status":2,"group":"default",
+                 "used_quota":9000000,"models":"m1"},
+                {"id":5,"name":"main","key":"channel-secret","type":1,"status":1,"group":"vip",
+                 "priority":10,"weight":3,"balance":1.5,"used_quota":1000000,"response_time":120,
+                 "models":"m1,m2,m3,m4","tag":"t"}
+            ]}),
+            "/api/data/" => json!([
+                {"model_name":"small","created_at":now-7200,"count":5,"quota":250000,"token_used":50},
+                {"model_name":"big","created_at":now-3600,"count":2,"quota":500000,"token_used":100,
+                 "cache_read_tokens":30,"cache_creation_tokens":7},
+                {"model_name":"big","created_at":now-7200,"count":1,"quota":250000,"token_used":10}
+            ]),
+            "/api/log/stat" => {
+                assert!(query.starts_with("type=2&start_timestamp="), "{query}");
+                if query.ends_with("&channel=6") {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                if query.ends_with("&channel=5") {
+                    json!({"quota":750000,"rpm":2,"tpm":20})
+                } else {
+                    json!({"quota":1000000,"rpm":3,"tpm":30})
+                }
+            }
+            path => panic!("unexpected {path}"),
+        };
+        Json(json!({"success":true,"data":data})).into_response()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let new_api = json!({"enabled":true,"baseUrl":base,"userId":42});
+    let s = start_with(&up, false, false, new_api).await;
+
+    let get = |query: &str| {
+        client()
+            .get(format!("{}/api/v3/newapi{query}", s.admin))
+            .bearer_auth("reader")
+            .send()
+    };
+    assert_eq!(get("?range=bad").await.unwrap().status(), 400);
+    let response = get("?range=24h&refresh=true").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let v: Value = response.json().await.unwrap();
+    assert!(!v.to_string().contains("secret"), "{v}");
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["range"], "24h");
+    assert_eq!(v["version"], "v1.2.3");
+    assert_eq!(v["currency"], "USD");
+    assert_eq!(
+        v["account"],
+        json!({"username":"root","balanceUsd":10.0,"usedUsd":5.0,"requestCount":12})
+    );
+    assert_eq!(
+        v["summary"],
+        json!({"costUsd":2.0,"requests":8,"tokens":160,"cacheReadTokens":30,
+            "cacheCreationTokens":7,"rpm":3,"tpm":30,"todayCostUsd":2.0,"todayRpm":3,
+            "todayTpm":30,"enabledChannels":1,"totalChannels":2})
+    );
+    assert_eq!(
+        v["byModel"],
+        json!([
+            {"model":"big","costUsd":1.5,"sharePercent":75.0,"requests":3,"tokens":110,
+             "cacheReadTokens":30,"cacheCreationTokens":7},
+            {"model":"small","costUsd":0.5,"sharePercent":25.0,"requests":5,"tokens":50,
+             "cacheReadTokens":0,"cacheCreationTokens":0}
+        ])
+    );
+    assert_eq!(
+        v["byChannel"],
+        json!([
+            {"id":5,"name":"main","mappedSlug":"b","status":1,"group":"vip","priority":10,
+             "weight":3,"responseTimeMs":120,"balance":1.5,"periodCostUsd":1.5,"totalUsedUsd":2.0,
+             "rpm":2,"tpm":20,"modelsCount":4,"modelsPreview":"m1, m2, m3, ...","tag":"t"},
+            {"id":6,"name":"spare","mappedSlug":null,"status":2,"group":"default","priority":0,
+             "weight":0,"responseTimeMs":null,"balance":null,"periodCostUsd":0.0,
+             "totalUsedUsd":18.0,"rpm":0,"tpm":0,"modelsCount":1,"modelsPreview":"m1","tag":null}
+        ])
+    );
+    let timeline = v["timeline"].as_array().unwrap();
+    assert_eq!(timeline.len(), 25);
+    assert!(timeline.is_sorted_by_key(|t| t["ts"].as_str().unwrap()));
+    let busy: Vec<_> = timeline
+        .iter()
+        .filter(|t| t["requests"] != 0)
+        .map(|t| (&t["costUsd"], &t["requests"], &t["tokens"]))
+        .collect();
+    assert_eq!(
+        busy,
+        [
+            (&json!(1.0), &json!(6), &json!(60)),
+            (&json!(1.0), &json!(2), &json!(100))
+        ]
+    );
+    assert_eq!(
+        s.api("channels/b", None).await["newApi"],
+        json!({"name":"main","status":1,"priority":10,"weight":3,"periodCostUsd":1.5,
+            "totalUsedUsd":2.0,"rpm":2})
     );
 }

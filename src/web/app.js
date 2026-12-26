@@ -1,8 +1,8 @@
 'use strict'
 const $ = selector => document.querySelector(selector)
-const tabs = ['Overview','Audits','Channels','Trends','Alerts','Baselines','Probes','Gallery','Control']
+const tabs = ['Overview','Audits','Channels','NewApi','Trends','Alerts','Baselines','Probes','Gallery','Control']
 const tabLabels = {
-  Overview:'总览', Audits:'审计明细', Channels:'渠道', Trends:'趋势', Alerts:'告警',
+  Overview:'总览', Audits:'审计明细', Channels:'渠道', NewApi:'New API', Trends:'趋势', Alerts:'告警',
   Baselines:'基线', Probes:'探针', Gallery:'画廊', Control:'熔断控制'
 }
 const healthZh = {
@@ -73,6 +73,7 @@ const windowZh = { '5h':'5小时窗口', '7d':'7天窗口' }
 
 const view = $('#view'), select = $('select')
 let token = '', generation = 0, controlResult, controlling = false
+let newApiRange = '24h', newApiForce = false, newApiStrip = ''
 const esc = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 const markup = Symbol('markup')
 const raw = html => ({[markup]: html})
@@ -82,6 +83,8 @@ const action = (label, i) => '<button data-index="'+i+'">'+label+'</button>'
 const fmtRule = (r,labels=ruleZh) => labels[r] ? labels[r]+' ('+r+')' : (r || '—')
 const fmtHealth = s => healthZh[s] || s || '暂无样本'
 const fmtChannel = slug => slug === 'front' || !slug ? '主入口 (front)' : slug
+const fmtUsd = v => v == null ? '—' : '$'+v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:Math.abs(v)<1?4:2})
+const fmtTokens = v => v.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2})
 
 const controlReasons = {
   'Manual simulation':'手动触发熔断演练', 'Restore preview':'渠道恢复预览',
@@ -137,7 +140,7 @@ function chart(title, data, field, ceiling) {
   let svg = '<svg class="chart" viewBox="0 0 980 230" role="img" aria-label="'+esc(title)+'">'
   for (let i=0;i<=4;i++) {
     const y = 184-39*i
-    svg += '<path stroke="var(--line)" d="M66 '+y+'h864"/><text text-anchor="end" x="55" y="'+(y+4)+'">'+Math.round(top*i/4)+'</text>'
+    svg += '<path stroke="var(--line)" d="M66 '+y+'h864"/><text text-anchor="end" x="55" y="'+(y+4)+'">'+(top<10?+(top*i/4).toFixed(2):Math.round(top*i/4))+'</text>'
   }
   svg += '<polyline stroke="currentColor" stroke-width="2.5" fill="none" points="'+points.join(' ')+'"/>'
   points.forEach(([x,y],i)=>{svg+='<circle cx="'+x+'" cy="'+y+'" r="3" fill="currentColor"><title>'+
@@ -193,6 +196,41 @@ function quotaSection(quotas) {
 const channelTable = channels => table('渠道健康状态',['渠道','最近模型','健康分','覆盖率','状态','请求数'],
   channels.map(c=>[fmtChannel(c.slug),c.latest?.model,c.latest?.score,c.latest?c.latest.coverage+'%':'—',fmtHealth(c.latest?.status),c.requests]),
   '暂无渠道数据。')
+const newApiStatus = s => ({
+  1:raw('<span class="badge badge-ok">启用</span>'),
+  2:raw('<span class="badge badge-warn">手动禁用</span>'),
+  3:raw('<span class="badge badge-danger">自动禁用</span>')
+})[s] ?? s
+function newApiSummary(data) {
+  if (!data.enabled || data.error) return ''
+  const {summary,account} = data
+  return '<div class="newapi-strip"><span>New API 今日花费 '+fmtUsd(summary.todayCostUsd)+' · 账户余额 '+fmtUsd(account.balanceUsd)+
+    ' · 启用渠道 '+esc(summary.enabledChannels)+'/'+esc(summary.totalChannels)+'</span><a href="#NewApi">查看用量与渠道 →</a></div>'
+}
+function newApiPage(data) {
+  if (!data.enabled) return '<article class="mode newapi-off"><h2>New API 集成未开启</h2><p>在 config.json 中设置 newApi.enabled = true，并通过环境变量 NEW_API_ADMIN_TOKEN 提供管理员令牌，重启后即可查看用量、花费与渠道状态。</p></article>'
+  const ranges = Object.entries({'24h':'24 小时','7d':'7 天','30d':'30 天'}).map(([range,label])=>
+    '<button data-newapi-range="'+range+'"'+(range===newApiRange?' class="primary"':'')+'>'+label+'</button>').join('')
+  if (data.error) return '<div class="bar newapi-bar">'+ranges+'</div><section class="attention urgent newapi-error"><div class="sec-head"><h2>New API 查询失败</h2><button data-newapi-refresh="1">重试</button></div><p>'+esc(data.error)+'</p></section>'
+  const {summary,account} = data
+  const cards = [
+    ['账户余额',fmtUsd(account.balanceUsd)],
+    ['今日花费',fmtUsd(summary.todayCostUsd),summary.todayRpm+' RPM'],
+    ['周期花费',fmtUsd(summary.costUsd),'累计 '+fmtUsd(account.usedUsd)],
+    ['周期请求 / Tokens',summary.requests.toLocaleString()+' 次',fmtTokens(summary.tokens)+' tokens · 缓存 '+fmtTokens(summary.cacheReadTokens)],
+    ['启用渠道',summary.enabledChannels+' / '+summary.totalChannels]
+  ].map(([label,value,note])=>'<article>'+label+'<b>'+esc(value)+'</b>'+(note?'<small>'+esc(note)+'</small>':'')+'</article>').join('')
+  return '<div class="bar newapi-bar">'+ranges+'<button data-newapi-refresh="1">立即刷新</button><span>New API '+esc(data.version)+' · 更新于 '+esc(time(data.fetchedAt))+'</span></div>'+
+    '<div class="cards newapi-cards">'+cards+'</div>'+
+    chart('花费趋势 (USD)',data.timeline.toReversed(),'costUsd')+
+    table('模型用量与花费',['模型','花费 (USD)','占比','请求数','总 Tokens','缓存读取','缓存写入'],
+      data.byModel.map(m=>[m.model,fmtUsd(m.costUsd),m.sharePercent+'%',m.requests.toLocaleString(),fmtTokens(m.tokens),fmtTokens(m.cacheReadTokens),fmtTokens(m.cacheCreationTokens)]),
+      '该周期暂无用量记录。')+
+    table('New API 渠道',['ID','名称','审计映射','状态','分组','优先级 / 权重','延迟 (ms)','周期花费','历史累计','RPM / TPM','模型数'],
+      data.byChannel.map(c=>[c.id,c.name,c.mappedSlug,newApiStatus(c.status),c.group,c.priority+' / '+c.weight,c.responseTimeMs||'—',
+        fmtUsd(c.periodCostUsd),fmtUsd(c.totalUsedUsd),c.rpm+' / '+c.tpm,raw('<span title="'+esc(c.modelsPreview)+'">'+esc(c.modelsCount)+'</span>')]),
+      'New API 中暂无渠道。')
+}
 const bucket = s => {const [channel,...parts]=JSON.parse(s);return [channel||'front',...parts].join(' · ')}
 
 const incidentFilters = $('#incident-filters'), auditFilters = $('#audit-filters')
@@ -282,8 +320,10 @@ async function render() {
     await activeTab(tab,id)
     return
   }
-  let html='', perform
+  let html='', perform, strip
   if (tab==='Overview') {
+    // Loaded separately, so a slow New API never delays the rest of the page.
+    strip=api('newapi?range=24h').then(newApiSummary).catch(()=>'')
     const [metrics,channels,audits,quotas,top]=await Promise.all([
       'metrics','channels','audits?'+filterQuery(auditFilters),'quotas','incidents?state=open&sort=priority&limit=5'
     ].map(p=>api(p)))
@@ -291,13 +331,20 @@ async function render() {
     html = attention(metrics,top)
     html += '<div class="cards">'+[['审计记录',metrics.audits],['未恢复告警',metrics.openIncidents],['待发送通知',metrics.pending],['丢弃审计数',metrics.audit_dropped_total]]
       .map(([label,n])=>'<article>'+label+'<b>'+esc(n.toLocaleString())+'</b></article>').join('')+'</div>'
-    html += quotaSection(quotas) + channelTable(channels)
+    html += newApiStrip + quotaSection(quotas) + channelTable(channels)
     $('#audit-results').innerHTML = auditTable(audits)
     recentAudits.hidden = false
   } else if (tab==='Channels') {
     const channels=await api('channels')
-    html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道'],
-      channels.map(c=>[fmtChannel(c.slug),c.upstream,c.provider||'自动识别',c.newApiChannelId,c.free?'是':'否']),'暂无静态路由配置。')
+    const remote=channels.some(c=>c.newApi)
+    html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道',...(remote?['New API 状态','24h 花费','历史累计']:[])],
+      channels.map(c=>[fmtChannel(c.slug),c.upstream,c.provider||'自动识别',c.newApiChannelId,c.free?'是':'否',
+        ...(remote?[newApiStatus(c.newApi?.status),fmtUsd(c.newApi?.periodCostUsd),fmtUsd(c.newApi?.totalUsedUsd)]:[])]),'暂无静态路由配置。')
+  } else if (tab==='NewApi') {
+    if(!view.querySelector('.newapi-bar,.newapi-off'))view.innerHTML='<section><h2>New API</h2><p>正在加载用量与渠道…</p></section>'
+    const force=newApiForce
+    newApiForce=false
+    html=newApiPage(await api('newapi?range='+newApiRange+(force?'&refresh=true':'')))
   } else if (tab==='Trends') {
     const channels=await api('channels')
     const current=select.value||'front'
@@ -373,6 +420,12 @@ async function render() {
   view.querySelectorAll('section').forEach((el,i)=>{el.scrollLeft=positions[i]||0})
   if(readOnly)view.querySelectorAll('[data-index]').forEach(b=>b.disabled=true)
   scrollTo(0,y)
+  strip?.then(markup=>{
+    newApiStrip=markup
+    if(id!==generation)return
+    view.querySelector('.newapi-strip')?.remove()
+    view.querySelector('.cards')?.insertAdjacentHTML('afterend',markup)
+  })
   const shown=pages
   view.onclick=async e=>{
     if(e.target.closest('.attention a[href="#Alerts"]')){
@@ -385,6 +438,14 @@ async function render() {
     if(silence){
       controlling=true;e.target.disabled=true
       try{await api('quotas/'+silence+'/silence',{minutes:Number(minutes)});await refresh()}catch(err){fail(err)}finally{controlling=false;e.target.disabled=false}
+      return
+    }
+    const {newapiRange,newapiRefresh}=e.target.dataset
+    if(newapiRange){newApiRange=newapiRange;return load()}
+    if(newapiRefresh){
+      e.target.disabled=true
+      newApiForce=true
+      try{await refresh()}catch(err){fail(err)}finally{e.target.disabled=false}
       return
     }
     if(e.target.dataset.quotaCheck){

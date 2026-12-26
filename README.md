@@ -112,6 +112,10 @@ cd ~/.local/state/model-audit
 
 Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers`、GET `/api/v3/control-log`、POST `/api/v3/breakers/{slug}/simulate`（可选 `{"reason":"drill"}`）和 POST `/api/v3/breakers/{slug}/restore`。恢复默认预览，`--apply` 或 `{"apply":true}` 在关闭 dry run 后才执行。首次发现人工改动会中止操作。核对远端后对已暂停的渠道显式执行恢复会覆盖当前值，并清除暂停。
 
+### 用量与渠道面板
+
+设置 `newApi.enabled=true` 并提供 `NEW_API_ADMIN_TOKEN` 后，Web 的 New API 页展示余额、花费趋势、模型用量和渠道状态，可切换 24 小时、7 天、30 天或立即刷新。总览页显示今日花费摘要，渠道页为已映射 `newApiChannelId` 的渠道附加状态与花费。面板只读，无需启用熔断器。管理 API 为 GET `/api/v3/newapi?range=24h|7d|30d`，加 `&refresh=true` 跳过缓存。
+
 ## Telegram 与 Webhook
 
 通过 @BotFather 创建机器人，向机器人发送消息或将它加入目标群组，从 Bot API 的 getUpdates 结果获取 chat.id。在服务进程的环境中设置 `TELEGRAM_BOT_TOKEN`。将下面的 `chatId` 替换为目标会话。运行 `./model-audit notify test` 直接调用 Telegram 的 `sendMessage`。默认直连，使用 Clash 时将 `proxy` 设为本地 HTTP 代理地址，例如 `http://127.0.0.1:7890`。自建 Bot API 服务可覆盖 `notify.telegram.apiBase`。Telegram 使用显式 `proxy` 配置。Webhook 单独启用，发送 JSON POST。
@@ -160,7 +164,7 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
 }
 ```
 
-机器人菜单共 6 项：`/quota`、`/status`、`/verify`、`/probe`、`/runs`、`/help`。前五项可简写为 `/q`、`/s`、`/v`、`/p`、`/r`。关闭 `allowProbes` 时隐藏测试相关菜单和按钮。
+机器人菜单共 6 项：`/quota`、`/status`、`/verify`、`/probe`、`/runs`、`/help`。前五项可简写为 `/q`、`/s`、`/v`、`/p`、`/r`。关闭 `allowProbes` 时隐藏测试相关菜单和按钮。启用 `newApi.enabled` 后增加第 7 项 `/usage`（简写 `/u`）。
 
 日常操作点按钮即可，下表文字指令仍全部可用：
 
@@ -176,6 +180,7 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
 | `/start`、`/help` | 操作面板与指令说明，支持 `/help@机器人用户名` |
 | `/quota`、`/quota 5h mc`、`/quota 7d` | 查询持久化窗口、年龄、重置时间及静默状态。使用窗口编号，隐藏账号与 PIN |
 | `/quota refresh` | 异步刷新并返回摘要，全局冷却 60 秒。刷新按正常规则触发或恢复告警 |
+| `/usage`、`/u 7d`、`/usage refresh` | New API 余额、花费、前 5 个模型与前 8 个渠道，范围可选 24h（默认）、7d、30d。优先返回缓存，无缓存或刷新时异步拉取，全局冷却 15 秒 |
 | `/status` | 最近采集、过期窗口、丢弃计数、待发告警、本人任务与日预算 |
 | `/silence 1`、`/silence 1 30`、`/silence 1 0` | 窗口 #1 静默 60 分钟（默认）、30 分钟或解除，允许 0–1440 分钟，均需确认。以当前 `/quota` 编号为准 |
 | `/probe`、`/probe ma`、`/probe ma ladder`、`/probe mc cache standard` | 渠道、探针、可选档位，缺少渠道或探针时用按钮选择。档位默认 quick。免费 quick 直接入队，付费或 standard 返回预估和确认按钮 |
@@ -239,7 +244,7 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 - 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
 - 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
-管理页面包含总览、请求、渠道、趋势、告警、基线、探针、画廊和控制。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+管理页面包含总览、请求、渠道、New API、趋势、告警、基线、探针、画廊和控制。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`newapi`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
 
 ### 明细与运维
 

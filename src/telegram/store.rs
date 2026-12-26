@@ -64,7 +64,7 @@ fn parsed(bot: &Bot, m: &Message) -> Option<(i64, Vec<String>)> {
     let cmd = cmd.to_ascii_lowercase();
     words[0] = commands::expand(&cmd);
     let limit = if matches!(words[0], "help" | "start" | "status" | "runs")
-        || words[0] == "quota" && !words.contains(&"refresh")
+        || matches!(words[0], "quota" | "usage") && !words.contains(&"refresh")
     {
         300
     } else {
@@ -337,13 +337,51 @@ pub(super) async fn deliver(bot: &Bot) {
         sleep(Duration::from_secs(1)).await
     }
 }
+fn permitted(bot: &Bot, rows: &[Value]) -> bool {
+    rows.iter()
+        .any(|v| v[1].as_i64().is_some_and(|u| authorized(bot.tg(), u, u)))
+}
+async fn refresh_quota(bot: &Bot) -> Reply {
+    let check = crate::quota::check_now(&bot.cfg);
+    match tokio::time::timeout(Duration::from_secs(30), check).await {
+        Ok(Ok(v)) => commands::quota_reply(&v, None, None),
+        _ => Reply::text("刷新失败，请稍后使用 /quota 查询最近有效值"),
+    }
+}
+async fn refresh_usage(bot: &Bot, range: &str) -> Reply {
+    let fetch = crate::control::newapi::overview(&bot.cfg, range, true);
+    let v = tokio::time::timeout(Duration::from_secs(15), fetch)
+        .await
+        .unwrap_or_else(|_| json!({"range":range,"error":"请求超时"}));
+    commands::render_usage(&v)
+}
+async fn finish(id: i64, rows: Vec<Value>, result: Reply) {
+    let saved = blocking(move || {
+        let mut db = storage::open()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows {
+            let (uid, user, ..): (i64, i64, String, Option<String>) = serde_json::from_value(row)?;
+            reply(&tx, id, user, format!("refresh:{uid}"), &result)?;
+            tx.execute(
+                "UPDATE telegram_commands SET state='finished' WHERE bot_id=? AND update_id=?",
+                params![id, uid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await;
+    if saved.is_err() {
+        fault(Failure(503, 0))
+    }
+}
 pub(super) async fn refresh(bot: &Bot) {
     loop {
         let id = bot.id;
         let jobs = blocking(move || {
             storage::values(
                 &storage::open()?,
-                "SELECT json_array(update_id,user_id)
+                "SELECT json_array(update_id,user_id,action,scope)
             FROM telegram_commands
             WHERE bot_id=?
             AND state='refresh'
@@ -353,35 +391,26 @@ pub(super) async fn refresh(bot: &Bot) {
             )
         })
         .await;
-        if let Ok(rows) = jobs
-            && !rows.is_empty()
-        {
-            let result = if rows
-                .iter()
-                .any(|v| v[1].as_i64().is_some_and(|u| authorized(bot.tg(), u, u)))
-            {
-                let check = crate::quota::check_now(&bot.cfg);
-                match tokio::time::timeout(Duration::from_secs(30), check).await {
-                    Ok(Ok(v)) => commands::quota_reply(&v, None, None),
-                    _ => Reply::text("刷新失败，请稍后使用 /quota 查询最近有效值"),
-                }
+        let (usage, quota): (Vec<_>, Vec<_>) = jobs
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|v| v[2] == "usage_refresh");
+        if !quota.is_empty() {
+            let result = if permitted(bot, &quota) {
+                refresh_quota(bot).await
             } else {
                 Reply::text("权限已撤销")
             };
-            let saved=blocking(move||{
-                let mut db=storage::open()?;
-                let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                for row in rows {
-                    let (uid,user):(i64,i64)=serde_json::from_value(row)?;
-                    reply(&tx,id,user,format!("refresh:{uid}"),&result)?;
-                    tx.execute("UPDATE telegram_commands SET state='finished' WHERE bot_id=? AND update_id=?",params![id,uid])?;
-                }
-                tx.commit()?;
-                Ok(())
-            }).await;
-            if saved.is_err() {
-                fault(Failure(503, 0))
-            }
+            finish(id, quota, result).await;
+        }
+        for row in usage {
+            let rows = vec![row];
+            let result = if permitted(bot, &rows) {
+                refresh_usage(bot, rows[0][3].as_str().unwrap_or("24h")).await
+            } else {
+                Reply::text("权限已撤销")
+            };
+            finish(id, rows, result).await;
         }
         sleep(Duration::from_secs(2)).await
     }

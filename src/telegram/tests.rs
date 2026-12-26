@@ -494,3 +494,122 @@ fn rate_limit_and_unavailable_quota() {
     let text = commands::render_quota(&q, None, None);
     assert!(text.contains("过期") && text.contains("重置 未知") && !text.contains("hidden"));
 }
+fn refresh_job(db: &Connection, id: i64) -> (String, String, Option<String>) {
+    db.query_row(
+        "SELECT action,state,scope FROM telegram_commands WHERE update_id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+#[test]
+fn usage_visibility_follows_new_api() {
+    let (mut bot, db) = fixture();
+    let names = |bot: &Bot| -> Vec<String> {
+        let menu = commands::menu(&bot.cfg);
+        let rows = menu.as_array().unwrap().iter();
+        rows.map(|v| v["command"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&bot),
+        ["quota", "status", "verify", "probe", "runs", "help"]
+    );
+    for (id, text) in [(1, "/usage"), (2, "/u refresh")] {
+        assert_eq!(call(&bot, &db, id, text), "New API 集成未开启");
+    }
+    assert_eq!(press(&bot, &db, 3, "ur:24h"), "New API 集成未开启");
+    call(&bot, &db, 4, "/help");
+    assert!(!buttons(&db, 4).contains(&"u:24h".into()));
+
+    Arc::make_mut(&mut bot.cfg).new_api.enabled = true;
+    assert_eq!(names(&bot).len(), 7);
+    assert!(names(&bot).contains(&"usage".into()));
+    assert!(call(&bot, &db, 5, "/start").contains("/usage"));
+    assert!(buttons(&db, 5).contains(&"u:24h".into()));
+}
+#[test]
+fn usage_schedules_refresh_with_own_cooldown() {
+    let (mut bot, db) = fixture();
+    Arc::make_mut(&mut bot.cfg).new_api.enabled = true;
+    let job = |range: &str| {
+        (
+            "usage_refresh".to_owned(),
+            "refresh".to_owned(),
+            Some(range.to_owned()),
+        )
+    };
+    assert!(call(&bot, &db, 1, "/usage 90d").contains("用法"));
+    assert!(call(&bot, &db, 2, "/quota refresh").contains("已安排刷新"));
+    assert!(press(&bot, &db, 3, "u:7d").contains("正在拉取"));
+    assert_eq!(refresh_job(&db, 3), job("7d"));
+    assert!(press(&bot, &db, 4, "ur:24h").contains("冷却"));
+    db.execute(
+        "UPDATE telegram_commands SET state='finished' WHERE update_id=3",
+        [],
+    )
+    .unwrap();
+    assert!(call(&bot, &db, 5, "/u refresh").contains("冷却"));
+    db.execute(
+        "UPDATE telegram_commands SET created_at=created_at-16 WHERE update_id=3",
+        [],
+    )
+    .unwrap();
+    assert!(press(&bot, &db, 6, "ur:24h").contains("正在拉取"));
+    assert_eq!(refresh_job(&db, 6), job("24h"));
+
+    // Usage panels stay tappable for a day. Unknown ranges are ignored.
+    for (id, data, age) in [(7, "u:7d", 86401), (8, "u:90d", 0), (9, "ur", 0)] {
+        let mut v = tap(id, data);
+        v["callback_query"]["message"]["date"] = json!(now() - age);
+        store::dispatch(&db, &bot, &serde_json::from_value(v).unwrap()).unwrap();
+    }
+    let last: i64 = db
+        .query_row("SELECT max(update_id) FROM telegram_commands", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(last, 6);
+    let mut v = tap(10, "u");
+    v["callback_query"]["message"]["date"] = json!(now() - 3600);
+    assert!(respond(&bot, &db, v).contains("冷却"));
+}
+#[test]
+fn usage_rendering() {
+    let models: Vec<_> = (1..=6)
+        .map(|i| json!({"model":format!("model-{i}"),"costUsd":1.5,"requests":i}))
+        .collect();
+    let channels: Vec<_> = (1..=9)
+        .map(|i| json!({"name":format!("ch-{i}"),"status":i,"periodCostUsd":0.25,"totalUsedUsd":8}))
+        .collect();
+    let v = json!({
+        "enabled":true,"range":"7d","fetchedAt":"2026-12-26T04:00:00Z",
+        "account":{"balanceUsd":12.345,"usedUsd":100},
+        "summary":{"todayCostUsd":1,"costUsd":9.5,"requests":321,"tokens":1234567,"cacheReadTokens":4500,"rpm":3},
+        "byModel":models,"byChannel":channels
+    });
+    let r = commands::render_usage(&v);
+    for part in [
+        "New API 用量（7d）· 北京时间 12-26 12:00\n",
+        "累计 $100.00\n今日 $1.00 · 周期 $9.50 · 321 次 · 1.23M tok（缓存 4.50K）· 3 RPM",
+        "\n• model-5 · $1.50 · 5次",
+        "\n🟢 ch-1 · 周期 $0.25 · 累计 $8.00",
+        "\n🟡 ch-2 ",
+        "\n🔴 ch-3 ",
+        "\n🔴 ch-8 ",
+    ] {
+        assert!(r.text.contains(part), "{part}: {}", r.text);
+    }
+    assert!(!r.text.contains("model-6") && !r.text.contains("ch-9"));
+    let row = &r.markup.unwrap()["inline_keyboard"][0];
+    for (i, data) in ["u:24h", "u:7d", "u:30d", "ur:7d"].iter().enumerate() {
+        assert_eq!(row[i]["callback_data"], *data);
+    }
+
+    let r = commands::render_usage(&json!({"enabled":true,"range":"30d","error":"HTTP 500"}));
+    assert_eq!(r.text, "New API 查询失败：HTTP 500");
+    assert_eq!(
+        r.markup.unwrap()["inline_keyboard"],
+        json!([[{"text":"🔄 重试","callback_data":"ur:30d"}]])
+    );
+}

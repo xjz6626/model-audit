@@ -113,3 +113,12 @@ section:has(.quota-bar) td:nth-child(n+6){white-space:normal;overflow-wrap:anywh
 section:has(.quota-bar) td:last-child{max-width:180px;color:var(--muted)}
 @media(max-width:980px){section:has(.quota-bar) td:last-child{grid-column:1/-1;max-width:none}section:has(.quota-bar) td:nth-child(n+6){max-width:none}}
 @media(max-width:520px){header .bar{flex-wrap:wrap}#history .controls{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px}#history input{padding-inline:5px;font-size:13px}.pager{font-size:13px}dialog{padding:15px}}
+.newapi-bar{flex-wrap:wrap;margin-bottom:16px}
+.newapi-bar span{margin-left:auto;color:var(--muted);font-size:13px}
+.newapi-cards{grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr))}
+.newapi-cards b{font-size:24px;overflow-wrap:anywhere}
+.newapi-cards small{display:block;font-size:12px}
+.newapi-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 16px;margin-bottom:20px;padding:6px 18px;background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:12px;font-size:14px}
+.newapi-strip a{color:var(--accent)}
+.newapi-error p{overflow-wrap:anywhere}
+@media(max-width:680px){.newapi-bar span{margin-left:0;flex-basis:100%}.newapi-cards b{font-size:20px}.newapi-strip{padding:6px 12px}.newapi-error p{padding:0 12px 12px}}
