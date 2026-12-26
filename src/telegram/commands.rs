@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{fmt::Write, sync::OnceLock};
 const MENU: [(&str, &str); 7] = [
     ("quota", "查看或刷新 5h / 7d 配额"),
-    ("usage", "New API 用量花费与渠道"),
+    ("usage", "New API Token 用量与渠道"),
     ("status", "系统状态与剩余预算"),
     ("verify", "一键快速 FPD 核验"),
     ("probe", "引导选择渠道与探针"),
@@ -263,7 +263,7 @@ fn compact(v: &Value) -> String {
     let n = v.as_f64().unwrap_or_default();
     for (size, unit) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] {
         if n >= size {
-            return format!("{:.2}{unit}", n / size);
+            return format!("{:.1}{unit}", n / size);
         }
     }
     n.to_string()
@@ -276,36 +276,36 @@ pub(super) fn render_usage(v: &Value) -> Reply {
             json!([[button("🔄 重试", format!("ur:{range}"))]]),
         );
     }
-    let usd = |v: &Value| format!("${:.2}", v.as_f64().unwrap_or_default());
-    let (account, total) = (&v["account"], &v["summary"]);
+    let total = &v["summary"];
     let mut text = format!(
-        "New API 用量（{range}）· 北京时间 {}\n余额 {} · 累计 {}\n今日 {} · 周期 {} · {} 次 · {} tok（缓存 {}）· {} RPM",
+        "New API Token 用量（{range}）· 北京时间 {}\n今日 {} tok（{} 次）· 周期 {} tok（{} 次）\n常规 {} · 缓存读 {} · 缓存写 {} · {} RPM / {} TPM",
         short_time(&v["fetchedAt"]),
-        usd(&account["balanceUsd"]),
-        usd(&account["usedUsd"]),
-        usd(&total["todayCostUsd"]),
-        usd(&total["costUsd"]),
+        compact(&total["todayTotalTokens"]),
+        total["todayRequests"],
+        compact(&total["totalTokens"]),
         total["requests"],
         compact(&total["tokens"]),
         compact(&total["cacheReadTokens"]),
-        total["rpm"]
+        compact(&total["cacheCreationTokens"]),
+        total["rpm"],
+        compact(&total["tpm"])
     );
     let rows = |key: &str| v[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let (models, channels) = (rows("byModel"), rows("byChannel"));
     if !models.is_empty() {
-        text.push_str("\n\n模型花费");
+        text.push_str("\n\n模型用量");
     }
     for m in models.iter().take(5) {
         let _ = write!(
             text,
-            "\n• {} · {} · {}次",
+            "\n• {} · {} tok · {}次",
             m["model"].as_str().unwrap_or("-"),
-            usd(&m["costUsd"]),
+            compact(&m["totalTokens"]),
             m["requests"]
         );
     }
     if !channels.is_empty() {
-        text.push_str("\n\n渠道花费");
+        text.push_str("\n\n渠道用量");
     }
     for c in channels.iter().take(8) {
         let flag = match c["status"].as_i64() {
@@ -315,10 +315,10 @@ pub(super) fn render_usage(v: &Value) -> Reply {
         };
         let _ = write!(
             text,
-            "\n{flag} {} · 周期 {} · 累计 {}",
+            "\n{flag} {} · {} tok · {}次",
             c["name"].as_str().unwrap_or("-"),
-            usd(&c["periodCostUsd"]),
-            usd(&c["totalUsedUsd"])
+            compact(&c["periodTokens"]),
+            c["periodRequests"]
         );
     }
     Reply::buttons(
@@ -395,8 +395,8 @@ impl Context<'_> {
             button("📈 状态", "s")
         ])];
         if self.bot.cfg.new_api.enabled {
-            text.push_str("\n/usage [24h|7d|30d] New API 用量（快捷 /u）· /usage refresh 刷新");
-            rows.push(json!([button("💰 用量花费", "u:24h")]));
+            text.push_str("\n/usage [24h|7d|30d] New API Token 用量（快捷 /u）· /usage refresh 刷新");
+            rows.push(json!([button("📊 Token 用量", "u:24h")]));
         }
         if c.allow_probes {
             text.push_str(

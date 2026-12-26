@@ -795,6 +795,12 @@ async fn large_sse_history_read_only_and_online_backup() {
 
 #[tokio::test]
 async fn newapi_overview_disabled_and_enabled() {
+    fn start_timestamp(query: &str) -> i64 {
+        let mut pairs = query.split('&');
+        let value = pairs.find_map(|p| p.strip_prefix("start_timestamp="));
+        value.unwrap().parse().unwrap()
+    }
+
     let (up, _) = upstream().await;
     let s = start(&up, false, false).await;
     assert_eq!(s.api("newapi", None).await, json!({"enabled":false}));
@@ -816,12 +822,30 @@ async fn newapi_overview_disabled_and_enabled() {
                  "priority":10,"weight":3,"balance":1.5,"used_quota":1000000,"response_time":120,
                  "models":"m1,m2,m3,m4","tag":"t"}
             ]}),
+            // Today's range starts at midnight UTC+8.
+            "/api/data/" if (start_timestamp(query) + 28800) % 86400 == 0 => json!([
+                {"model_name":"big","created_at":now,"count":2,"quota":500000,"token_used":100,
+                 "cache_read_tokens":30,"cache_creation_tokens":7}
+            ]),
             "/api/data/" => json!([
                 {"model_name":"small","created_at":now-7200,"count":5,"quota":250000,"token_used":50},
                 {"model_name":"big","created_at":now-3600,"count":2,"quota":500000,"token_used":100,
                  "cache_read_tokens":30,"cache_creation_tokens":7},
                 {"model_name":"big","created_at":now-7200,"count":1,"quota":250000,"token_used":10}
             ]),
+            "/api/log/" => {
+                let row = |channel, prompt, completion| {
+                    json!({"channel":channel,"prompt_tokens":prompt,"completion_tokens":completion,
+                        "quota":1000,"content":"log-secret","token_name":"token-secret"})
+                };
+                let items = if query.starts_with("p=1&page_size=100&type=2&start_timestamp=") {
+                    vec![row(5, 100, 20), row(6, 5, 1)]
+                } else {
+                    assert!(query.starts_with("p=2&"), "{query}");
+                    vec![row(5, 30, 10)]
+                };
+                json!({"total":3,"items":items})
+            }
             "/api/log/stat" => {
                 assert!(query.starts_with("type=2&start_timestamp="), "{query}");
                 if query.ends_with("&channel=6") {
@@ -853,27 +877,26 @@ async fn newapi_overview_disabled_and_enabled() {
     let response = get("?range=24h&refresh=true").await.unwrap();
     assert_eq!(response.status(), 200);
     let v: Value = response.json().await.unwrap();
-    assert!(!v.to_string().contains("secret"), "{v}");
+    for word in ["secret", "Usd", "cost", "balance", "quota"] {
+        assert!(!v.to_string().contains(word), "{word}: {v}");
+    }
     assert_eq!(v["enabled"], true);
     assert_eq!(v["range"], "24h");
     assert_eq!(v["version"], "v1.2.3");
-    assert_eq!(v["currency"], "USD");
-    assert_eq!(
-        v["account"],
-        json!({"username":"root","balanceUsd":10.0,"usedUsd":5.0,"requestCount":12})
-    );
+    assert_eq!(v["account"], json!({"username":"root","requestCount":12}));
     assert_eq!(
         v["summary"],
-        json!({"costUsd":2.0,"requests":8,"tokens":160,"cacheReadTokens":30,
-            "cacheCreationTokens":7,"rpm":3,"tpm":30,"todayCostUsd":2.0,"todayRpm":3,
-            "todayTpm":30,"enabledChannels":1,"totalChannels":2})
+        json!({"requests":8,"tokens":160,"cacheReadTokens":30,"cacheCreationTokens":7,
+            "totalTokens":197,"rpm":3,"tpm":30,"todayRequests":2,"todayTokens":100,
+            "todayCacheReadTokens":30,"todayCacheCreationTokens":7,"todayTotalTokens":137,
+            "todayRpm":3,"todayTpm":30,"enabledChannels":1,"totalChannels":2,"logsCapped":false})
     );
     assert_eq!(
         v["byModel"],
         json!([
-            {"model":"big","costUsd":1.5,"sharePercent":75.0,"requests":3,"tokens":110,
+            {"model":"big","totalTokens":147,"sharePercent":74.62,"requests":3,"tokens":110,
              "cacheReadTokens":30,"cacheCreationTokens":7},
-            {"model":"small","costUsd":0.5,"sharePercent":25.0,"requests":5,"tokens":50,
+            {"model":"small","totalTokens":50,"sharePercent":25.38,"requests":5,"tokens":50,
              "cacheReadTokens":0,"cacheCreationTokens":0}
         ])
     );
@@ -881,11 +904,12 @@ async fn newapi_overview_disabled_and_enabled() {
         v["byChannel"],
         json!([
             {"id":5,"name":"main","mappedSlug":"b","status":1,"group":"vip","priority":10,
-             "weight":3,"responseTimeMs":120,"balance":1.5,"periodCostUsd":1.5,"totalUsedUsd":2.0,
+             "weight":3,"responseTimeMs":120,"periodRequests":2,"promptTokens":130,
+             "completionTokens":30,"periodTokens":160,
              "rpm":2,"tpm":20,"modelsCount":4,"modelsPreview":"m1, m2, m3, ...","tag":"t"},
             {"id":6,"name":"spare","mappedSlug":null,"status":2,"group":"default","priority":0,
-             "weight":0,"responseTimeMs":null,"balance":null,"periodCostUsd":0.0,
-             "totalUsedUsd":18.0,"rpm":0,"tpm":0,"modelsCount":1,"modelsPreview":"m1","tag":null}
+             "weight":0,"responseTimeMs":null,"periodRequests":1,"promptTokens":5,
+             "completionTokens":1,"periodTokens":6,"rpm":0,"tpm":0,"modelsCount":1,"modelsPreview":"m1","tag":null}
         ])
     );
     let timeline = v["timeline"].as_array().unwrap();
@@ -894,18 +918,18 @@ async fn newapi_overview_disabled_and_enabled() {
     let busy: Vec<_> = timeline
         .iter()
         .filter(|t| t["requests"] != 0)
-        .map(|t| (&t["costUsd"], &t["requests"], &t["tokens"]))
+        .map(|t| (&t["totalTokens"], &t["requests"], &t["tokens"]))
         .collect();
     assert_eq!(
         busy,
         [
-            (&json!(1.0), &json!(6), &json!(60)),
-            (&json!(1.0), &json!(2), &json!(100))
+            (&json!(60), &json!(6), &json!(60)),
+            (&json!(137), &json!(2), &json!(100))
         ]
     );
     assert_eq!(
         s.api("channels/b", None).await["newApi"],
-        json!({"name":"main","status":1,"priority":10,"weight":3,"periodCostUsd":1.5,
-            "totalUsedUsd":2.0,"rpm":2})
+        json!({"name":"main","status":1,"priority":10,"weight":3,"periodRequests":2,
+            "periodTokens":160,"rpm":2,"tpm":20})
     );
 }

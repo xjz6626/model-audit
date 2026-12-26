@@ -20,6 +20,7 @@ const CACHE_TTL: Duration = Duration::from_secs(15);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(150);
 const UTC8: i64 = 8 * 3600;
 const DAY: i64 = 86400;
+const LOG_PAGES: usize = 20;
 // Range name, length and timeline bucket size in seconds.
 const RANGES: [(&str, i64, i64); 3] = [
     ("24h", DAY, 3600),
@@ -64,35 +65,15 @@ impl<T> Page<T> {
 }
 
 // Telemetry structs mirror the upstream schema and must never gain a secret field.
-#[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct StatusInfo {
     version: String,
-    quota_per_unit: f64,
-    display_in_currency: bool,
-    quota_display_type: String,
-}
-impl Default for StatusInfo {
-    fn default() -> Self {
-        Self {
-            version: String::new(),
-            quota_per_unit: 500000.0,
-            display_in_currency: true,
-            quota_display_type: "USD".into(),
-        }
-    }
 }
 
-#[allow(dead_code)]
 #[derive(Deserialize)]
 struct UserSelf {
-    id: i64,
     username: String,
-    #[serde(default)]
-    quota: i64,
-    #[serde(default)]
-    used_quota: i64,
     #[serde(default)]
     request_count: i64,
 }
@@ -112,9 +93,6 @@ struct ChannelDetail {
     priority: i64,
     #[serde(default, deserialize_with = "nullable")]
     weight: i64,
-    balance: Option<f64>,
-    #[serde(default)]
-    used_quota: i64,
     response_time: Option<i64>,
     test_time: Option<i64>,
     #[serde(default)]
@@ -135,7 +113,6 @@ struct QuotaPoint {
     created_at: i64,
     channel_id: i64,
     count: i64,
-    quota: i64,
     token_used: i64,
     cache_read_tokens: i64,
     cache_creation_tokens: i64,
@@ -144,9 +121,29 @@ struct QuotaPoint {
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 struct LogStat {
-    quota: i64,
     rpm: i64,
     tpm: i64,
+}
+
+// Upstream serializes the channel ID of a log row as "channel".
+#[derive(Deserialize)]
+struct LogRow {
+    #[serde(alias = "channel")]
+    channel_id: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Volume {
+    requests: i64,
+    prompt: i64,
+    completion: i64,
+}
+impl Volume {
+    fn tokens(&self) -> i64 {
+        self.prompt + self.completion
+    }
 }
 
 pub(super) struct NewApiClient {
@@ -276,11 +273,36 @@ impl NewApiClient {
         }
         Ok(self.get(&path).await?.unwrap_or_default())
     }
+    // The flag reports that the page limit was hit before all logs were read.
+    async fn channel_volumes(&self, start: i64, end: i64) -> Result<(HashMap<i64, Volume>, bool)> {
+        let mut volumes: HashMap<i64, Volume> = HashMap::new();
+        let mut seen = 0;
+        for p in 1..=LOG_PAGES {
+            let path = format!(
+                "/api/log/?p={p}&page_size=100&type=2&start_timestamp={start}&end_timestamp={end}"
+            );
+            let Some(page) = self.get::<Page<LogRow>>(&path).await? else {
+                return Ok((volumes, false));
+            };
+            let (items, total) = page.into_parts();
+            let count = items.len();
+            seen += count;
+            for row in items {
+                let volume = volumes.entry(row.channel_id).or_default();
+                volume.requests += 1;
+                volume.prompt += row.prompt_tokens;
+                volume.completion += row.completion_tokens;
+            }
+            if count == 0 || total.map_or(count < 100, |n| seen >= n) {
+                return Ok((volumes, false));
+            }
+        }
+        Ok((volumes, true))
+    }
 }
 
 #[derive(Default)]
 struct Usage {
-    quota: i64,
     requests: i64,
     tokens: i64,
     cache_read: i64,
@@ -288,11 +310,13 @@ struct Usage {
 }
 impl Usage {
     fn add(&mut self, p: &QuotaPoint) {
-        self.quota += p.quota;
         self.requests += p.count;
         self.tokens += p.token_used;
         self.cache_read += p.cache_read_tokens;
         self.cache_creation += p.cache_creation_tokens;
+    }
+    fn total(&self) -> i64 {
+        self.tokens + self.cache_read + self.cache_creation
     }
 }
 
@@ -355,24 +379,32 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
     let client = NewApiClient::new(&cfg.new_api)?;
     let now = Utc::now().timestamp();
     let start = now - seconds;
-    let (status, user, mut channels, points, period, today) = tokio::try_join!(
+    let (status, user, mut channels, points, today_points, logs, live) = tokio::try_join!(
         client.get::<StatusInfo>("/api/status"),
         client.get::<UserSelf>("/api/user/self"),
         client.list_channel_details(),
         client.quota_points(start, now),
+        client.quota_points(bucket(now, DAY), now),
+        client.channel_volumes(start, now),
         client.log_stat(start, now, None),
-        client.log_stat(bucket(now, DAY), now, None),
     )?;
     let status = status.unwrap_or_default();
     let user = user.context("missing New API user")?;
+    let (volumes, logs_capped) = logs;
+    let volume = |id: i64| volumes.get(&id).copied().unwrap_or_default();
 
     let mapped: HashMap<i64, &str> = cfg
         .channels
         .iter()
         .filter_map(|c| Some((c.new_api_channel_id?, c.slug.as_str())))
         .collect();
-    channels.sort_by_key(|c| (!mapped.contains_key(&c.id), Reverse(c.used_quota)));
-    let ids: Vec<i64> = channels.iter().take(24).map(|c| c.id).collect();
+    channels.sort_by_key(|c| {
+        let v = volume(c.id);
+        (Reverse(v.tokens()), Reverse(v.requests), c.id)
+    });
+    let mut ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    ids.sort_by_key(|id| !mapped.contains_key(id));
+    ids.truncate(24);
     let client = &client;
     let stats: HashMap<i64, LogStat> = stream::iter(ids)
         .map(|id| async move {
@@ -383,16 +415,12 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
         .collect()
         .await;
     let stat = |id: i64| stats.get(&id).copied().unwrap_or_default();
-    channels.sort_by_key(|c| (Reverse(stat(c.id).quota), Reverse(c.used_quota), c.id));
-
-    let unit = if status.quota_per_unit > 0.0 {
-        status.quota_per_unit
-    } else {
-        500000.0
-    };
-    let usd = |quota: i64| fixed(quota as f64 / unit, 4);
 
     let mut total = Usage::default();
+    let mut today = Usage::default();
+    for p in &today_points {
+        today.add(p);
+    }
     let mut models: BTreeMap<&str, Usage> = BTreeMap::new();
     // Idle periods stay on the timeline as empty buckets.
     let mut timeline: BTreeMap<i64, Usage> = (bucket(start, size)..=now)
@@ -408,26 +436,26 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
             .add(p);
     }
     let mut models: Vec<_> = models.into_iter().collect();
-    models.sort_by_key(|(_, u)| (Reverse(u.quota), Reverse(u.requests)));
+    models.sort_by_key(|(_, u)| (Reverse(u.total()), Reverse(u.requests)));
 
     let by_model: Vec<Value> = models
         .iter()
         .map(|(model, u)| {
             json!({
                 "model": model,
-                "costUsd": usd(u.quota),
-                "sharePercent": fixed(u.quota as f64 * 100.0 / total.quota.max(1) as f64, 2),
-                "requests": u.requests,
                 "tokens": u.tokens,
                 "cacheReadTokens": u.cache_read,
                 "cacheCreationTokens": u.cache_creation,
+                "totalTokens": u.total(),
+                "sharePercent": fixed(u.total() as f64 * 100.0 / total.total().max(1) as f64, 2),
+                "requests": u.requests,
             })
         })
         .collect();
     let by_channel: Vec<Value> = channels
         .iter()
         .map(|c| {
-            let s = stat(c.id);
+            let (s, v) = (stat(c.id), volume(c.id));
             let names: Vec<&str> = c
                 .models
                 .split(',')
@@ -447,9 +475,10 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
                 "priority": c.priority,
                 "weight": c.weight,
                 "responseTimeMs": c.response_time,
-                "balance": c.balance,
-                "periodCostUsd": usd(s.quota),
-                "totalUsedUsd": usd(c.used_quota),
+                "periodRequests": v.requests,
+                "promptTokens": v.prompt,
+                "completionTokens": v.completion,
+                "periodTokens": v.tokens(),
                 "rpm": s.rpm,
                 "tpm": s.tpm,
                 "modelsCount": names.len(),
@@ -466,9 +495,11 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
             json!({
                 "ts": at(ts).to_rfc3339_opts(SecondsFormat::Secs, true),
                 "label": at(ts + UTC8).format(label).to_string(),
-                "costUsd": usd(u.quota),
-                "requests": u.requests,
                 "tokens": u.tokens,
+                "cacheReadTokens": u.cache_read,
+                "cacheCreationTokens": u.cache_creation,
+                "totalTokens": u.total(),
+                "requests": u.requests,
             })
         })
         .collect();
@@ -478,27 +509,28 @@ async fn fetch(cfg: &ServerConfig, range: &str) -> Result<Value> {
         "range": range,
         "fetchedAt": config::now(),
         "version": status.version,
-        "currency": status.quota_display_type,
-        "quotaPerUnit": unit,
         "account": {
             "username": user.username,
-            "balanceUsd": usd(user.quota),
-            "usedUsd": usd(user.used_quota),
             "requestCount": user.request_count,
         },
         "summary": {
-            "costUsd": usd(period.quota),
             "requests": total.requests,
             "tokens": total.tokens,
             "cacheReadTokens": total.cache_read,
             "cacheCreationTokens": total.cache_creation,
-            "rpm": period.rpm,
-            "tpm": period.tpm,
-            "todayCostUsd": usd(today.quota),
-            "todayRpm": today.rpm,
-            "todayTpm": today.tpm,
+            "totalTokens": total.total(),
+            "rpm": live.rpm,
+            "tpm": live.tpm,
+            "todayRequests": today.requests,
+            "todayTokens": today.tokens,
+            "todayCacheReadTokens": today.cache_read,
+            "todayCacheCreationTokens": today.cache_creation,
+            "todayTotalTokens": today.total(),
+            "todayRpm": live.rpm,
+            "todayTpm": live.tpm,
             "enabledChannels": channels.iter().filter(|c| c.status == 1).count(),
             "totalChannels": channels.len(),
+            "logsCapped": logs_capped,
         },
         "byModel": by_model,
         "byChannel": by_channel,
@@ -526,12 +558,10 @@ fn ranges_and_utc8_buckets() {
 #[test]
 fn telemetry_defaults_and_nulls() {
     let status: StatusInfo = serde_json::from_str("{}").unwrap();
-    assert_eq!(status.quota_per_unit, 500000.0);
-    assert!(status.display_in_currency);
-    assert_eq!(status.quota_display_type, "USD");
+    assert_eq!(status.version, "");
     let c: ChannelDetail =
         serde_json::from_str(r#"{"id":1,"status":1,"priority":null,"weight":null}"#).unwrap();
-    assert_eq!((c.priority, c.weight, c.balance), (0, 0, None));
+    assert_eq!((c.priority, c.weight), (0, 0));
 }
 
 #[tokio::test]
@@ -556,7 +586,7 @@ async fn overview_paginates_and_caches_only_success() -> Result<()> {
         async move {
             let data = match uri.path() {
                 "/api/user/self" if !healthy => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-                "/api/status" => json!({"quota_per_unit": 0}),
+                "/api/status" => json!({"version": "v1", "quota_per_unit": 500000}),
                 "/api/user/self" => json!({"id": 1, "username": "root"}),
                 "/api/channel/" => {
                     // 1-indexed: p=0 is an alias of p=1.
@@ -570,8 +600,23 @@ async fn overview_paginates_and_caches_only_success() -> Result<()> {
                         .collect();
                     json!({"items": items, "total": 150, "page": 1})
                 }
-                "/api/data/" => json!([]),
-                _ => json!({"quota": 250000}),
+                "/api/data/" => json!([{
+                    "model_name": "m", "created_at": Utc::now().timestamp(), "count": 2,
+                    "quota": 250000, "token_used": 10, "cache_read_tokens": 5,
+                    "cache_creation_tokens": 1
+                }]),
+                "/api/log/" => {
+                    let mut query = uri.query().unwrap().split('&');
+                    let p = query.find_map(|q| q.strip_prefix("p=")).unwrap();
+                    let p: usize = p.parse().unwrap();
+                    assert!((1..=LOG_PAGES).contains(&p));
+                    let row = json!({
+                        "channel": if p % 2 == 1 { 150 } else { 2 }, "prompt_tokens": 2,
+                        "completion_tokens": p % 2, "content": "log-secret"
+                    });
+                    json!({"items": vec![row; 100], "total": 5000})
+                }
+                _ => json!({"quota": 250000, "rpm": 7, "tpm": 70}),
             };
             Ok(Json(json!({"success": true, "data": data})))
         }
@@ -586,12 +631,29 @@ async fn overview_paginates_and_caches_only_success() -> Result<()> {
     healthy.store(true, Ordering::SeqCst);
     let live = overview(&cfg, "7d", false).await;
     assert_eq!(live["summary"]["totalChannels"], 150);
-    assert_eq!(live["summary"]["costUsd"], 0.5);
-    assert_eq!(live["quotaPerUnit"], 500000.0);
+    assert_eq!(live["summary"]["totalTokens"], 16);
+    assert_eq!(live["summary"]["todayTotalTokens"], 16);
+    assert_eq!(live["summary"]["todayRequests"], 2);
+    assert_eq!(live["summary"]["logsCapped"], true);
+    assert_eq!(live["byModel"][0]["totalTokens"], 16);
+    assert_eq!(live["byModel"][0]["sharePercent"], 100.0);
     assert_eq!(live["timeline"].as_array().unwrap().len(), 8);
-    let costs = live["byChannel"].as_array().unwrap().iter();
-    assert_eq!(costs.filter(|c| c["periodCostUsd"] == 0.5).count(), 24);
-    assert!(!live.to_string().contains("channel-secret"));
+    let channels = live["byChannel"].as_array().unwrap();
+    let top: Vec<_> = channels[..3]
+        .iter()
+        .map(|c| json!([c["id"], c["periodRequests"], c["periodTokens"], c["rpm"]]))
+        .collect();
+    assert_eq!(
+        json!(top),
+        json!([[150, 1000, 3000, 7], [2, 1000, 2000, 7], [1, 0, 0, 7]])
+    );
+    assert_eq!(channels[0]["promptTokens"], 2000);
+    assert_eq!(channels[0]["completionTokens"], 1000);
+    assert_eq!(channels.iter().filter(|c| c["tpm"] == 70).count(), 24);
+    let text = live.to_string().to_lowercase();
+    for word in ["secret", "usd", "cost", "quota", "balance", "currency"] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
 
     healthy.store(false, Ordering::SeqCst);
     assert_eq!(overview(&cfg, "7d", false).await, live);

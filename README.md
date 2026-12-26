@@ -114,7 +114,7 @@ Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers
 
 ### 用量与渠道面板
 
-设置 `newApi.enabled=true` 并提供 `NEW_API_ADMIN_TOKEN` 后，Web 的 New API 页展示余额、花费趋势、模型用量和渠道状态，可切换 24 小时、7 天、30 天或立即刷新。总览页显示今日花费摘要，渠道页为已映射 `newApiChannelId` 的渠道附加状态与花费。面板只读，无需启用熔断器。管理 API 为 GET `/api/v3/newapi?range=24h|7d|30d`，加 `&refresh=true` 跳过缓存。
+设置 `newApi.enabled=true` 并提供 `NEW_API_ADMIN_TOKEN` 后，Web 的 New API 页展示 Token 用量趋势、请求数、实时 RPM / TPM、模型用量和渠道状态，可切换 24 小时、7 天、30 天或立即刷新。总览页显示今日与 24 小时 Token 用量摘要，渠道页为已映射 `newApiChannelId` 的渠道附加状态、周期请求数与 Token 量。渠道 Token 量由消费日志汇总，每次最多读取最近 2000 条，超出时响应中的 `summary.logsCapped` 为 `true`。面板只读，无需启用熔断器。管理 API 为 GET `/api/v3/newapi?range=24h|7d|30d`，加 `&refresh=true` 跳过缓存。
 
 ## Telegram 与 Webhook
 
@@ -180,7 +180,7 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
 | `/start`、`/help` | 操作面板与指令说明，支持 `/help@机器人用户名` |
 | `/quota`、`/quota 5h mc`、`/quota 7d` | 查询持久化窗口、年龄、重置时间及静默状态。使用窗口编号，隐藏账号与 PIN |
 | `/quota refresh` | 异步刷新并返回摘要，全局冷却 60 秒。刷新按正常规则触发或恢复告警 |
-| `/usage`、`/u 7d`、`/usage refresh` | New API 余额、花费、前 5 个模型与前 8 个渠道，范围可选 24h（默认）、7d、30d。优先返回缓存，无缓存或刷新时异步拉取，全局冷却 15 秒 |
+| `/usage`、`/u 7d`、`/usage refresh` | New API Token 用量、请求数、RPM / TPM、前 5 个模型与前 8 个渠道，范围可选 24h（默认）、7d、30d。优先返回缓存，无缓存或刷新时异步拉取，全局冷却 15 秒 |
 | `/status` | 最近采集、过期窗口、丢弃计数、待发告警、本人任务与日预算 |
 | `/silence 1`、`/silence 1 30`、`/silence 1 0` | 窗口 #1 静默 60 分钟（默认）、30 分钟或解除，允许 0–1440 分钟，均需确认。以当前 `/quota` 编号为准 |
 | `/probe`、`/probe ma`、`/probe ma ladder`、`/probe mc cache standard` | 渠道、探针、可选档位，缺少渠道或探针时用按钮选择。档位默认 quick。免费 quick 直接入队，付费或 standard 返回预估和确认按钮 |

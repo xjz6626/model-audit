@@ -577,30 +577,33 @@ fn usage_schedules_refresh_with_own_cooldown() {
 #[test]
 fn usage_rendering() {
     let models: Vec<_> = (1..=6)
-        .map(|i| json!({"model":format!("model-{i}"),"costUsd":1.5,"requests":i}))
+        .map(|i| json!({"model":format!("model-{i}"),"totalTokens":45600,"requests":i}))
         .collect();
     let channels: Vec<_> = (1..=9)
-        .map(|i| json!({"name":format!("ch-{i}"),"status":i,"periodCostUsd":0.25,"totalUsedUsd":8}))
+        .map(|i| json!({"name":format!("ch-{i}"),"status":i,"periodTokens":789,"periodRequests":12}))
         .collect();
     let v = json!({
         "enabled":true,"range":"7d","fetchedAt":"2026-12-26T04:00:00Z",
-        "account":{"balanceUsd":12.345,"usedUsd":100},
-        "summary":{"todayCostUsd":1,"costUsd":9.5,"requests":321,"tokens":1234567,"cacheReadTokens":4500,"rpm":3},
+        "summary":{"todayTotalTokens":45600,"todayRequests":7,"totalTokens":1239167,"requests":321,
+            "tokens":1234567,"cacheReadTokens":4500,"cacheCreationTokens":100,"rpm":3,"tpm":2500},
         "byModel":models,"byChannel":channels
     });
     let r = commands::render_usage(&v);
     for part in [
-        "New API 用量（7d）· 北京时间 12-26 12:00\n",
-        "累计 $100.00\n今日 $1.00 · 周期 $9.50 · 321 次 · 1.23M tok（缓存 4.50K）· 3 RPM",
-        "\n• model-5 · $1.50 · 5次",
-        "\n🟢 ch-1 · 周期 $0.25 · 累计 $8.00",
+        "New API Token 用量（7d）· 北京时间 12-26 12:00\n",
+        "\n今日 45.6K tok（7 次）· 周期 1.2M tok（321 次）\n",
+        "\n常规 1.2M · 缓存读 4.5K · 缓存写 100 · 3 RPM / 2.5K TPM",
+        "\n• model-5 · 45.6K tok · 5次",
+        "\n🟢 ch-1 · 789 tok · 12次",
         "\n🟡 ch-2 ",
         "\n🔴 ch-3 ",
         "\n🔴 ch-8 ",
     ] {
         assert!(r.text.contains(part), "{part}: {}", r.text);
     }
-    assert!(!r.text.contains("model-6") && !r.text.contains("ch-9"));
+    for part in ["model-6", "ch-9", "$", "余额", "花费"] {
+        assert!(!r.text.contains(part), "{part}: {}", r.text);
+    }
     let row = &r.markup.unwrap()["inline_keyboard"][0];
     for (i, data) in ["u:24h", "u:7d", "u:30d", "ur:7d"].iter().enumerate() {
         assert_eq!(row[i]["callback_data"], *data);

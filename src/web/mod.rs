@@ -243,9 +243,10 @@ fn channel(db: &Connection, cfg: &ServerConfig, slug: &str) -> Result<Option<Val
             "status":remote["status"],
             "priority":remote["priority"],
             "weight":remote["weight"],
-            "periodCostUsd":remote["periodCostUsd"],
-            "totalUsedUsd":remote["totalUsedUsd"],
-            "rpm":remote["rpm"]
+            "periodRequests":remote["periodRequests"],
+            "periodTokens":remote["periodTokens"],
+            "rpm":remote["rpm"],
+            "tpm":remote["tpm"]
         });
     }
     let key = (slug != "front").then_some(slug);

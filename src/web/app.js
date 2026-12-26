@@ -83,7 +83,6 @@ const action = (label, i) => '<button data-index="'+i+'">'+label+'</button>'
 const fmtRule = (r,labels=ruleZh) => labels[r] ? labels[r]+' ('+r+')' : (r || '—')
 const fmtHealth = s => healthZh[s] || s || '暂无样本'
 const fmtChannel = slug => slug === 'front' || !slug ? '主入口 (front)' : slug
-const fmtUsd = v => v == null ? '—' : '$'+v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:Math.abs(v)<1?4:2})
 const fmtTokens = v => v.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2})
 
 const controlReasons = {
@@ -140,7 +139,7 @@ function chart(title, data, field, ceiling) {
   let svg = '<svg class="chart" viewBox="0 0 980 230" role="img" aria-label="'+esc(title)+'">'
   for (let i=0;i<=4;i++) {
     const y = 184-39*i
-    svg += '<path stroke="var(--line)" d="M66 '+y+'h864"/><text text-anchor="end" x="55" y="'+(y+4)+'">'+(top<10?+(top*i/4).toFixed(2):Math.round(top*i/4))+'</text>'
+    svg += '<path stroke="var(--line)" d="M66 '+y+'h864"/><text text-anchor="end" x="55" y="'+(y+4)+'">'+(top<10?+(top*i/4).toFixed(2):top>=1e6?fmtTokens(top*i/4):Math.round(top*i/4))+'</text>'
   }
   svg += '<polyline stroke="currentColor" stroke-width="2.5" fill="none" points="'+points.join(' ')+'"/>'
   points.forEach(([x,y],i)=>{svg+='<circle cx="'+x+'" cy="'+y+'" r="3" fill="currentColor"><title>'+
@@ -203,32 +202,32 @@ const newApiStatus = s => ({
 })[s] ?? s
 function newApiSummary(data) {
   if (!data.enabled || data.error) return ''
-  const {summary,account} = data
-  return '<div class="newapi-strip"><span>New API 今日花费 '+fmtUsd(summary.todayCostUsd)+' · 账户余额 '+fmtUsd(account.balanceUsd)+
+  const {summary} = data
+  return '<div class="newapi-strip"><span>New API 今日 '+fmtTokens(summary.todayTotalTokens)+' tokens（'+esc(summary.todayRequests)+' 次）· 24h '+fmtTokens(summary.totalTokens)+' tokens'+
     ' · 启用渠道 '+esc(summary.enabledChannels)+'/'+esc(summary.totalChannels)+'</span><a href="#NewApi">查看用量与渠道 →</a></div>'
 }
 function newApiPage(data) {
-  if (!data.enabled) return '<article class="mode newapi-off"><h2>New API 集成未开启</h2><p>在 config.json 中设置 newApi.enabled = true，并通过环境变量 NEW_API_ADMIN_TOKEN 提供管理员令牌，重启后即可查看用量、花费与渠道状态。</p></article>'
+  if (!data.enabled) return '<article class="mode newapi-off"><h2>New API 集成未开启</h2><p>在 config.json 中设置 newApi.enabled = true，并通过环境变量 NEW_API_ADMIN_TOKEN 提供管理员令牌，重启后即可查看 Token 用量与渠道状态。</p></article>'
   const ranges = Object.entries({'24h':'24 小时','7d':'7 天','30d':'30 天'}).map(([range,label])=>
     '<button data-newapi-range="'+range+'"'+(range===newApiRange?' class="primary"':'')+'>'+label+'</button>').join('')
   if (data.error) return '<div class="bar newapi-bar">'+ranges+'</div><section class="attention urgent newapi-error"><div class="sec-head"><h2>New API 查询失败</h2><button data-newapi-refresh="1">重试</button></div><p>'+esc(data.error)+'</p></section>'
   const {summary,account} = data
   const cards = [
-    ['账户余额',fmtUsd(account.balanceUsd)],
-    ['今日花费',fmtUsd(summary.todayCostUsd),summary.todayRpm+' RPM'],
-    ['周期花费',fmtUsd(summary.costUsd),'累计 '+fmtUsd(account.usedUsd)],
-    ['周期请求 / Tokens',summary.requests.toLocaleString()+' 次',fmtTokens(summary.tokens)+' tokens · 缓存 '+fmtTokens(summary.cacheReadTokens)],
+    ['今日 Token 量',fmtTokens(summary.todayTotalTokens),summary.todayRequests+' 次 · '+summary.todayRpm+' RPM'],
+    ['周期 Token 总量',fmtTokens(summary.totalTokens),'常规 '+fmtTokens(summary.tokens)+' · 缓存读 '+fmtTokens(summary.cacheReadTokens)],
+    ['周期请求数',summary.requests.toLocaleString()+' 次','累计 '+account.requestCount.toLocaleString()+' 次'],
+    ['实时速率',summary.rpm+' RPM',fmtTokens(summary.tpm)+' TPM'],
     ['启用渠道',summary.enabledChannels+' / '+summary.totalChannels]
   ].map(([label,value,note])=>'<article>'+label+'<b>'+esc(value)+'</b>'+(note?'<small>'+esc(note)+'</small>':'')+'</article>').join('')
   return '<div class="bar newapi-bar">'+ranges+'<button data-newapi-refresh="1">立即刷新</button><span>New API '+esc(data.version)+' · 更新于 '+esc(time(data.fetchedAt))+'</span></div>'+
     '<div class="cards newapi-cards">'+cards+'</div>'+
-    chart('花费趋势 (USD)',data.timeline.toReversed(),'costUsd')+
-    table('模型用量与花费',['模型','花费 (USD)','占比','请求数','总 Tokens','缓存读取','缓存写入'],
-      data.byModel.map(m=>[m.model,fmtUsd(m.costUsd),m.sharePercent+'%',m.requests.toLocaleString(),fmtTokens(m.tokens),fmtTokens(m.cacheReadTokens),fmtTokens(m.cacheCreationTokens)]),
+    chart('Token 用量趋势',data.timeline.slice().reverse(),'totalTokens')+
+    table('模型 Token 用量',['模型','总 Tokens','占比','请求数','常规 Tokens','缓存读取','缓存写入'],
+      data.byModel.map(m=>[m.model,fmtTokens(m.totalTokens),m.sharePercent+'%',m.requests.toLocaleString(),fmtTokens(m.tokens),fmtTokens(m.cacheReadTokens),fmtTokens(m.cacheCreationTokens)]),
       '该周期暂无用量记录。')+
-    table('New API 渠道',['ID','名称','审计映射','状态','分组','优先级 / 权重','延迟 (ms)','周期花费','历史累计','RPM / TPM','模型数'],
+    table('New API 渠道',['ID','名称','审计映射','状态','分组','优先级 / 权重','延迟 (ms)','周期请求','输入 Tokens','输出 Tokens','周期 Tokens','RPM / TPM','模型数'],
       data.byChannel.map(c=>[c.id,c.name,c.mappedSlug,newApiStatus(c.status),c.group,c.priority+' / '+c.weight,c.responseTimeMs||'—',
-        fmtUsd(c.periodCostUsd),fmtUsd(c.totalUsedUsd),c.rpm+' / '+c.tpm,raw('<span title="'+esc(c.modelsPreview)+'">'+esc(c.modelsCount)+'</span>')]),
+        c.periodRequests.toLocaleString(),fmtTokens(c.promptTokens),fmtTokens(c.completionTokens),fmtTokens(c.periodTokens),c.rpm+' / '+c.tpm,raw('<span title="'+esc(c.modelsPreview)+'">'+esc(c.modelsCount)+'</span>')]),
       'New API 中暂无渠道。')
 }
 const bucket = s => {const [channel,...parts]=JSON.parse(s);return [channel||'front',...parts].join(' · ')}
@@ -337,9 +336,9 @@ async function render() {
   } else if (tab==='Channels') {
     const channels=await api('channels')
     const remote=channels.some(c=>c.newApi)
-    html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道',...(remote?['New API 状态','24h 花费','历史累计']:[])],
+    html=channelTable(channels)+table('静态路由配置',['渠道','上游地址','提供方','New API ID','免费渠道',...(remote?['New API 状态','周期请求','周期 Tokens']:[])],
       channels.map(c=>[fmtChannel(c.slug),c.upstream,c.provider||'自动识别',c.newApiChannelId,c.free?'是':'否',
-        ...(remote?[newApiStatus(c.newApi?.status),fmtUsd(c.newApi?.periodCostUsd),fmtUsd(c.newApi?.totalUsedUsd)]:[])]),'暂无静态路由配置。')
+        ...(remote?[newApiStatus(c.newApi?.status),c.newApi?.periodRequests.toLocaleString(),c.newApi&&fmtTokens(c.newApi.periodTokens)]:[])]),'暂无静态路由配置。')
   } else if (tab==='NewApi') {
     if(!view.querySelector('.newapi-bar,.newapi-off'))view.innerHTML='<section><h2>New API</h2><p>正在加载用量与渠道…</p></section>'
     const force=newApiForce
