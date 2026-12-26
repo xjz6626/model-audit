@@ -210,7 +210,7 @@ async fn scoped_menu_first_start_refresh_silence_and_restart() {
     a.wait(|f| f.refresh == 1 && f.offsets.contains(&10)).await;
     {
         let mut f = a.mock.lock().unwrap();
-        assert_eq!(f.menu.as_array().unwrap().len(), 6);
+        assert_eq!(f.menu.as_array().unwrap().len(), 7);
         assert_eq!(f.probes, 0);
         let mut other = msg(10, "/verify free");
         other["message"]["from"]["id"] = json!(9);

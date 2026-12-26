@@ -513,7 +513,9 @@ fn usage_visibility_follows_new_api() {
     };
     assert_eq!(
         names(&bot),
-        ["quota", "status", "verify", "probe", "runs", "help"]
+        [
+            "quota", "status", "alerts", "verify", "probe", "runs", "help"
+        ]
     );
     for (id, text) in [(1, "/usage"), (2, "/u refresh")] {
         assert_eq!(call(&bot, &db, id, text), "New API 集成未开启");
@@ -523,7 +525,7 @@ fn usage_visibility_follows_new_api() {
     assert!(!buttons(&db, 4).contains(&"u:24h".into()));
 
     Arc::make_mut(&mut bot.cfg).new_api.enabled = true;
-    assert_eq!(names(&bot).len(), 7);
+    assert_eq!(names(&bot).len(), 8);
     assert!(names(&bot).contains(&"usage".into()));
     assert!(call(&bot, &db, 5, "/start").contains("/usage"));
     assert!(buttons(&db, 5).contains(&"u:24h".into()));
@@ -573,6 +575,216 @@ fn usage_schedules_refresh_with_own_cooldown() {
     let mut v = tap(10, "u");
     v["callback_query"]["message"]["date"] = json!(now() - 3600);
     assert!(respond(&bot, &db, v).contains("冷却"));
+}
+#[test]
+fn alerts_detail_and_ack() {
+    let (bot, db) = fixture();
+    db.execute_batch("INSERT INTO incidents(id,channel_slug,model,rule_id,state,severity,ts,updated_at,occurrences,message) VALUES(7,'paid','gpt-6','MODEL_MISMATCH','open','high','2026-12-26T04:00:00Z','2026-12-26T04:00:00Z',3,'got gpt-5');
+        INSERT INTO notification_outbox(destination,recipient,payload,incident_id,merge_until,delivery_state) VALUES('telegram','r','{}',7,9999999999,'merging');").unwrap();
+    for (id, text) in [(1, "/alerts"), (2, "/a")] {
+        let list = call(&bot, &db, id, text);
+        assert!(list.contains("#7 · 高危 · 模型不匹配"), "{list}");
+        assert_eq!(buttons(&db, id), ["a:7", "a"]);
+    }
+    let detail = press(&bot, &db, 3, "a:7");
+    assert!(detail.contains("未恢复") && detail.contains("got gpt-5"));
+    assert_eq!(buttons(&db, 3), ["ak:7", "v:0", "p:0", "a"]);
+    assert!(press(&bot, &db, 4, "ak:7").contains("已确认"));
+    let row: (i64, String) = db
+        .query_row(
+            "SELECT acked,delivery_state FROM incidents i JOIN notification_outbox o ON o.incident_id=i.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (1, "cancelled".into()));
+    press(&bot, &db, 5, "a:7");
+    assert_eq!(buttons(&db, 5), ["v:0", "p:0", "a"]);
+    assert!(press(&bot, &db, 6, "ak:99").contains("无需确认"));
+}
+#[test]
+fn status_drill_down_panels() {
+    let (bot, db) = fixture();
+    call(&bot, &db, 1, "/status");
+    assert_eq!(buttons(&db, 1), ["a", "ch", "fl:1h", "b", "q"]);
+    let list = press(&bot, &db, 2, "ch");
+    assert!(list.contains("front") && list.contains("paid"));
+    assert_eq!(buttons(&db, 2), ["ch:0", "ch:1", "ch:2", "ch", "st"]);
+    for (id, data, slug) in [(3, "ch:0", "front"), (4, "ch:1", "paid")] {
+        let text = press(&bot, &db, id, data);
+        assert!(text.contains(slug) && !text.contains("http"), "{text}");
+    }
+    assert_eq!(buttons(&db, 4), ["v:0", "p:0", "ch"]);
+    assert!(press(&bot, &db, 5, "b").contains("暂无已映射渠道"));
+    assert_eq!(buttons(&db, 5), ["bl", "b"]);
+    assert!(press(&bot, &db, 6, "bl").contains("暂无记录"));
+    for status in [503, 429] {
+        db.execute("INSERT INTO audits(ts,source,channel_slug,status,payload) VALUES(strftime('%Y-%m-%dT%H:%M:%SZ','now'),'channel','paid',?,'{}')",[status]).unwrap();
+    }
+    let text = press(&bot, &db, 7, "fl:1h");
+    assert!(
+        text.contains("paid · 上游错误 · 1 次") && text.contains("paid · 限流 · 1 次"),
+        "{text}"
+    );
+}
+#[test]
+fn run_detail_and_paid_rerun_needs_confirmation() {
+    let (bot, db) = fixture();
+    call(&bot, &db, 1, "/verify mc");
+    press(&bot, &db, 2, &buttons(&db, 1)[0]);
+    assert!(press(&bot, &db, 3, "rd:1").contains("模型 gpt-6"));
+    assert_eq!(buttons(&db, 3), ["cx:1", "r"]);
+    call(&bot, &db, 4, "/cancel 1");
+    store::reconcile(&db, &bot).unwrap();
+    press(&bot, &db, 5, "rd:1");
+    assert_eq!(buttons(&db, 5), ["rr:1", "r"]);
+    assert!(press(&bot, &db, 6, "rr:1").contains("冷却"));
+    db.execute("UPDATE telegram_commands SET created_at=created_at-61", [])
+        .unwrap();
+    assert!(press(&bot, &db, 7, "rr:1").contains("/confirm"));
+    assert_eq!(count(&db), 1);
+    assert!(press(&bot, &db, 8, &buttons(&db, 7)[0]).contains("已排队 #2"));
+    assert!(press(&bot, &db, 9, "rr:99").contains("暂无可重跑"));
+    assert_eq!(count(&db), 2);
+}
+#[test]
+fn alert_buttons_only_for_authorized_private_chats() {
+    let (bot, _) = fixture();
+    let tg = bot.tg();
+    let body = json!({"severity":"high","incidentId":7,"channelSlug":"free"});
+    let data = |t: &Telegram, body: &Value| -> Option<Vec<Value>> {
+        let markup = alert_markup(t, body)?;
+        let row = markup["inline_keyboard"][0].as_array().unwrap().iter();
+        Some(row.map(|b| b["callback_data"].clone()).collect())
+    };
+    assert_eq!(
+        data(tg, &body).unwrap(),
+        [json!("a:7"), json!("ak:7"), json!("v:1")]
+    );
+    let mut other = body.clone();
+    other["channelSlug"] = Value::Null;
+    assert_eq!(data(tg, &other).unwrap().len(), 2);
+    for (key, value) in [
+        ("severity", json!("recovery")),
+        ("incidentId", json!(0)),
+        ("incidentId", Value::Null),
+    ] {
+        let mut v = body.clone();
+        v[key] = value;
+        assert!(data(tg, &v).is_none(), "{v}");
+    }
+    let rejected: [fn(&mut Telegram); 3] = [
+        |t| t.commands.enabled = false,
+        |t| t.chat_id = json!("-100123"),
+        |t| t.commands.allowed_chat_ids = vec![1],
+    ];
+    for change in rejected {
+        let mut t = tg.clone();
+        change(&mut t);
+        assert!(data(&t, &body).is_none());
+    }
+}
+#[test]
+fn daily_digest_hour_and_dedup() {
+    for (hour, valid) in [(24, false), (9, true)] {
+        let mut s = settings();
+        s["notify"]["telegram"]["commands"]["dailyDigestHour"] = json!(hour);
+        assert_eq!(config::parse_config(&s.to_string()).is_ok(), valid);
+    }
+    let (mut bot, db) = fixture();
+    let run = |bot: &Bot, at: &str| {
+        store::daily_digest(&db, bot, at.parse().unwrap()).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM telegram_replies WHERE dedup_key LIKE 'digest:%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&bot, "2026-12-26T09:00:00Z"), 0);
+    let cfg = Arc::make_mut(&mut bot.cfg);
+    cfg.notifications.telegram.commands.daily_digest_hour = Some(9);
+    cfg.new_api.enabled = true;
+    for (at, sent) in [
+        ("2026-12-26T08:59:00Z", 0),
+        ("2026-12-26T09:00:00Z", 1),
+        ("2026-12-26T09:59:00Z", 1),
+        ("2026-12-26T10:00:00Z", 1),
+        ("2026-12-27T09:00:00Z", 2),
+    ] {
+        assert_eq!(run(&bot, at), sent, "{at}");
+    }
+    quota_window(&db);
+    let r = commands::render_digest(&db, &bot.cfg).unwrap();
+    assert!(r.text.starts_with("每日汇总 · ") && r.text.contains("（北京时间）"));
+    assert!(r.text.contains("未恢复告警 0 · 严重 / 高危 0"));
+    assert!(r.text.contains("有效 1 / 过期 0 / 告警 0"), "{}", r.text);
+    assert!(!r.text.contains('$'));
+    let row = &r.markup.unwrap()["inline_keyboard"][0];
+    for (i, data) in ["a", "q", "u:24h"].iter().enumerate() {
+        assert_eq!(row[i]["callback_data"], *data);
+    }
+}
+#[test]
+fn breaker_restore_is_gated_and_confirmed() {
+    let (mut bot, db) = fixture();
+    let cfg = Arc::make_mut(&mut bot.cfg);
+    cfg.new_api.enabled = true;
+    cfg.channels[0].new_api_channel_id = Some(7);
+    db.execute("INSERT INTO channel_breakers(channel_slug,new_api_channel_id,base_url,state,original_priority,original_status,applied_priority,applied_status,failure_count,successes,last_reason,paused) VALUES('paid',7,?,'Open',5,1,-100,1,2,0,'',0)",[&bot.cfg.new_api.base_url]).unwrap();
+    let allow = |bot: &mut Bot, on: bool| {
+        Arc::make_mut(&mut bot.cfg)
+            .notifications
+            .telegram
+            .commands
+            .allow_control = on;
+    };
+    press(&bot, &db, 1, "b");
+    assert_eq!(buttons(&db, 1), ["bl", "b"]);
+    let denied = "熔断恢复未授权或渠道未映射";
+    assert_eq!(press(&bot, &db, 2, "br:0"), denied);
+
+    allow(&mut bot, true);
+    press(&bot, &db, 3, "b");
+    assert_eq!(buttons(&db, 3), ["br:0", "bl", "b"]);
+    assert_eq!(press(&bot, &db, 4, "br:1"), denied);
+    let job = |action: &str| {
+        (
+            action.to_owned(),
+            "refresh".to_owned(),
+            Some("paid".to_owned()),
+        )
+    };
+    let preview = json!({"slug":"paid","current":{"priority":-100,"status":1},"intended":{"priority":5,"status":1},"decision":"PREVIEW","paused":false});
+    let body = |key: &str| -> String {
+        db.query_row(
+            "SELECT body FROM telegram_replies WHERE dedup_key=?",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let offer = |bot: &Bot, id: i64| {
+        assert!(press(bot, &db, id, "br:0").contains("正在获取 paid"));
+        assert_eq!(refresh_job(&db, id), job("breaker_preview"));
+        store::offer_restore(&db, bot, id, USER, &preview).unwrap();
+        code(&body(&format!("refresh:{id}"))).replace("/confirm ", "ok:")
+    };
+    let ok = offer(&bot, 5);
+    assert!(body("refresh:5").contains("恢复为 优先级 5 / 状态 1"));
+    assert!(press(&bot, &db, 6, &ok).contains("正在执行 paid"));
+    assert_eq!(refresh_job(&db, 5), job("breaker_apply"));
+    assert!(press(&bot, &db, 7, &ok).contains("无效"));
+    // The result must not collide with the preview reply of the same command.
+    let row = json!([5, USER, "breaker_apply", "paid", null]);
+    store::settle(&db, bot.id, row, &store::Reply::text("已恢复 paid")).unwrap();
+    assert_eq!(body("apply:5"), "已恢复 paid");
+    assert_eq!(refresh_job(&db, 5).1, "finished");
+
+    let ok = offer(&bot, 8);
+    allow(&mut bot, false);
+    assert_eq!(press(&bot, &db, 9, &ok), denied);
+    assert_eq!(refresh_job(&db, 8).1, "done");
 }
 #[test]
 fn usage_rendering() {

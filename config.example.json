@@ -68,7 +68,9 @@
         "allowedProbes": ["fpd", "ladder"],
         "allowedTiers": ["quick"],
         "aliases": {},
-        "cooldownSeconds": 60
+        "cooldownSeconds": 60,
+        "allowControl": false,
+        "dailyDigestHour": null
       }
     },
     "webhook": {

@@ -10,7 +10,7 @@ use crate::{
     types::{ServerConfig, Telegram},
 };
 use anyhow::{Result, ensure};
-pub(crate) use commands::approved;
+pub(crate) use commands::{alert_markup, approved};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -34,16 +34,21 @@ pub struct Settings {
     pub allowed_tiers: Vec<Tier>,
     pub aliases: BTreeMap<String, String>,
     pub cooldown_seconds: i64,
+    #[serde(default)]
+    pub allow_control: bool,
+    #[serde(default)]
+    pub daily_digest_hour: Option<u8>,
+}
+fn alert_chat(t: &Telegram) -> Option<i64> {
+    t.chat_id
+        .as_i64()
+        .or_else(|| t.chat_id.as_str()?.parse().ok())
 }
 fn chats(t: &Telegram) -> Vec<i64> {
     if !t.commands.allowed_chat_ids.is_empty() {
         return t.commands.allowed_chat_ids.clone();
     }
-    t.chat_id
-        .as_i64()
-        .or_else(|| t.chat_id.as_str()?.parse().ok())
-        .into_iter()
-        .collect()
+    alert_chat(t).into_iter().collect()
 }
 fn authorized(t: &Telegram, chat: i64, user: i64) -> bool {
     let c = &t.commands;
@@ -92,6 +97,10 @@ pub fn validate(cfg: &ServerConfig) -> Result<()> {
             && !c.allowed_probes.contains(&Kind::Suite)
             && !c.allowed_tiers.contains(&Tier::Deep),
         "Telegram 冷却或档位无效"
+    );
+    ensure!(
+        c.daily_digest_hour.is_none_or(|h| h < 24),
+        "Telegram 每日摘要时刻须为 0–23"
     );
     ensure!(
         !c.allow_probes

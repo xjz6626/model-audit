@@ -1,5 +1,8 @@
 use super::*;
+use crate::control::breaker;
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::time::Instant;
 
 pub(super) struct Reply {
     pub text: String,
@@ -63,7 +66,7 @@ fn parsed(bot: &Bot, m: &Message) -> Option<(i64, Vec<String>)> {
     }
     let cmd = cmd.to_ascii_lowercase();
     words[0] = commands::expand(&cmd);
-    let limit = if matches!(words[0], "help" | "start" | "status" | "runs")
+    let limit = if matches!(words[0], "help" | "start" | "status" | "runs" | "alerts")
         || matches!(words[0], "quota" | "usage") && !words.contains(&"refresh")
     {
         300
@@ -80,7 +83,7 @@ fn tapped(bot: &Bot, q: &CallbackQuery) -> Option<(i64, Vec<String>)> {
     let words = commands::decode(&bot.tg().commands, q.data.as_deref()?)?;
     // Telegram dates the message, not the tap. Panels stay usable for a day,
     // while buttons that can start a probe expire quickly.
-    let limit = if matches!(words[0].as_str(), "verify" | "probe") && words.len() > 1 {
+    let limit = if matches!(words[0].as_str(), "verify" | "probe" | "rerun") && words.len() > 1 {
         300
     } else {
         86400
@@ -355,17 +358,131 @@ async fn refresh_usage(bot: &Bot, range: &str) -> Reply {
         .unwrap_or_else(|_| json!({"range":range,"error":"请求超时"}));
     commands::render_usage(&v)
 }
+fn preview_hash(v: &Value) -> String {
+    blake3::hash(v.to_string().as_bytes()).to_hex().to_string()
+}
+async fn restore_preview(bot: &Bot, slug: &str) -> Result<Value, String> {
+    if !commands::controllable(&bot.cfg) {
+        return Err(commands::RESTORE_DENIED.into());
+    }
+    let preview = async {
+        let mut db = storage::open()?;
+        breaker::restore(&mut db, &bot.cfg, slug, false).await
+    };
+    match tokio::time::timeout(Duration::from_secs(15), preview).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(restore_failed(slug, "预览", &e)),
+        Err(_) => Err(format!("{slug} 熔断恢复预览超时，请稍后重试")),
+    }
+}
+fn restore_failed(slug: &str, stage: &str, e: &anyhow::Error) -> String {
+    let reason = commands::redacted(&json!(format!("{e:#}")), 200);
+    format!("{slug} 熔断恢复{stage}失败：{reason}")
+}
+// Moves the job to a waiting confirmation bound to the previewed state.
+pub(super) fn offer_restore(
+    db: &Connection,
+    bot: &Bot,
+    uid: i64,
+    user: i64,
+    v: &Value,
+) -> Result<()> {
+    let request = json!({"breakerRestore":v["slug"],"previewHash":preview_hash(v)});
+    let ctx = commands::Context { bot, db, user, uid };
+    let result = ctx.preview(request, Value::Null, commands::restore_label(&bot.cfg, v))?;
+    reply(db, bot.id, user, format!("refresh:{uid}"), &result)
+}
+// Returns nothing once a confirmation has been offered.
+async fn preview_restore(bot: &Bot, row: &Value, slug: &str) -> Option<Reply> {
+    let v = match restore_preview(bot, slug).await {
+        Ok(v) => v,
+        Err(e) => return Some(Reply::text(e)),
+    };
+    match v["decision"].as_str() {
+        Some("ALREADY_CLOSED") => {
+            return Some(Reply::text(format!("{slug} 未处于熔断状态，无需恢复")));
+        }
+        Some("DISABLED") => return Some(Reply::text(commands::RESTORE_DENIED)),
+        _ => {}
+    }
+    let b = bot.clone();
+    let row = row.clone();
+    let saved = blocking(move || {
+        let (uid, user, ..): Job = serde_json::from_value(row)?;
+        let mut db = storage::open()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        offer_restore(&tx, &b, uid, user, &v)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await;
+    if saved.is_err() {
+        fault(Failure(503, 0))
+    }
+    None
+}
+async fn apply_restore(bot: &Bot, slug: &str, request: &str) -> String {
+    let current = match restore_preview(bot, slug).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let request: Value = serde_json::from_str(request).unwrap_or_default();
+    if request["previewHash"] != preview_hash(&current) {
+        return "渠道状态已变化，恢复已取消，请重新预览".into();
+    }
+    // No timeout here. Dropping the write midway would leave the channel paused.
+    let applied = async {
+        let mut db = storage::open()?;
+        breaker::restore(&mut db, &bot.cfg, slug, true).await
+    }
+    .await;
+    match applied {
+        Ok(v) if v["decision"] == "MANUAL_RESTORE" => format!("已恢复 {slug}"),
+        Ok(_) if bot.cfg.breaker.dry_run => format!("{slug} 未恢复：熔断器处于演练模式"),
+        Ok(v) if v["decision"] == "MANUAL_OVERRIDE" => {
+            format!("{slug} 未恢复：远端配置已被改动，自动控制已暂停，请重新预览并确认")
+        }
+        Ok(_) => format!("{slug} 未恢复：渠道状态已变化，请重新预览"),
+        Err(e) => restore_failed(slug, "执行", &e),
+    }
+}
+pub(super) fn daily_digest(db: &Connection, bot: &Bot, bjt: DateTime<Utc>) -> Result<()> {
+    let hour = bot.tg().commands.daily_digest_hour.map(u32::from);
+    if hour != Some(bjt.hour()) {
+        return Ok(());
+    }
+    let digest = commands::render_digest(db, &bot.cfg)?;
+    for u in chats(bot.tg()) {
+        if authorized(bot.tg(), u, u) {
+            let key = format!("digest:{u}:{}", bjt.format("%Y-%m-%d"));
+            reply(db, bot.id, u, key, &digest)?;
+        }
+    }
+    Ok(())
+}
+// Update ID, user ID, action, scope and request.
+type Job = (i64, i64, String, Option<String>, Option<String>);
+pub(super) fn settle(db: &Connection, id: i64, row: Value, result: &Reply) -> Result<()> {
+    let (uid, user, action, ..): Job = serde_json::from_value(row)?;
+    // The restore preview already used this command's refresh key.
+    let stage = if action == "breaker_apply" {
+        "apply"
+    } else {
+        "refresh"
+    };
+    reply(db, id, user, format!("{stage}:{uid}"), result)?;
+    db.execute(
+        "UPDATE telegram_commands SET state='finished' WHERE bot_id=? AND update_id=?",
+        params![id, uid],
+    )?;
+    Ok(())
+}
 async fn finish(id: i64, rows: Vec<Value>, result: Reply) {
     let saved = blocking(move || {
         let mut db = storage::open()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for row in rows {
-            let (uid, user, ..): (i64, i64, String, Option<String>) = serde_json::from_value(row)?;
-            reply(&tx, id, user, format!("refresh:{uid}"), &result)?;
-            tx.execute(
-                "UPDATE telegram_commands SET state='finished' WHERE bot_id=? AND update_id=?",
-                params![id, uid],
-            )?;
+            settle(&tx, id, row, &result)?;
         }
         tx.commit()?;
         Ok(())
@@ -376,12 +493,22 @@ async fn finish(id: i64, rows: Vec<Value>, result: Reply) {
     }
 }
 pub(super) async fn refresh(bot: &Bot) {
+    let mut digest_due = Instant::now();
     loop {
         let id = bot.id;
+        if bot.tg().commands.daily_digest_hour.is_some() && Instant::now() >= digest_due {
+            digest_due = Instant::now() + Duration::from_secs(60);
+            let b = bot.clone();
+            let bjt = Utc::now() + TimeDelta::hours(8);
+            let queued = blocking(move || daily_digest(&storage::open()?, &b, bjt)).await;
+            if queued.is_err() {
+                fault(Failure(503, 0))
+            }
+        }
         let jobs = blocking(move || {
             storage::values(
                 &storage::open()?,
-                "SELECT json_array(update_id,user_id,action,scope)
+                "SELECT json_array(update_id,user_id,action,scope,request_json)
             FROM telegram_commands
             WHERE bot_id=?
             AND state='refresh'
@@ -391,10 +518,10 @@ pub(super) async fn refresh(bot: &Bot) {
             )
         })
         .await;
-        let (usage, quota): (Vec<_>, Vec<_>) = jobs
+        let (quota, others): (Vec<_>, Vec<_>) = jobs
             .unwrap_or_default()
             .into_iter()
-            .partition(|v| v[2] == "usage_refresh");
+            .partition(|v| v[2] == "refresh");
         if !quota.is_empty() {
             let result = if permitted(bot, &quota) {
                 refresh_quota(bot).await
@@ -403,14 +530,23 @@ pub(super) async fn refresh(bot: &Bot) {
             };
             finish(id, quota, result).await;
         }
-        for row in usage {
+        for row in others {
             let rows = vec![row];
-            let result = if permitted(bot, &rows) {
-                refresh_usage(bot, rows[0][3].as_str().unwrap_or("24h")).await
+            let row = &rows[0];
+            let scope = row[3].as_str().unwrap_or_default();
+            let result = if !permitted(bot, &rows) {
+                Some(Reply::text("权限已撤销"))
+            } else if row[2] == "breaker_preview" {
+                preview_restore(bot, row, scope).await
+            } else if row[2] == "breaker_apply" {
+                let request = row[4].as_str().unwrap_or_default();
+                Some(Reply::text(apply_restore(bot, scope, request).await))
             } else {
-                Reply::text("权限已撤销")
+                Some(refresh_usage(bot, scope).await)
             };
-            finish(id, rows, result).await;
+            if let Some(result) = result {
+                finish(id, rows, result).await;
+            }
         }
         sleep(Duration::from_secs(2)).await
     }

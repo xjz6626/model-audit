@@ -159,12 +159,14 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
     "allowedProbes": ["fpd", "ladder", "pelican", "cache", "billing", "fidelity", "niah"],
     "allowedTiers": ["quick", "standard"],
     "aliases": {"mc":"magpie-codex", "tc":"tokenshop-codex", "tg":"tokenshop-grok", "ma":"magpie-aws"},
-    "cooldownSeconds": 60
+    "cooldownSeconds": 60,
+    "allowControl": false,
+    "dailyDigestHour": null
   }
 }
 ```
 
-机器人菜单共 6 项：`/quota`、`/status`、`/verify`、`/probe`、`/runs`、`/help`。前五项可简写为 `/q`、`/s`、`/v`、`/p`、`/r`。关闭 `allowProbes` 时隐藏测试相关菜单和按钮。启用 `newApi.enabled` 后增加第 7 项 `/usage`（简写 `/u`）。
+机器人菜单共 7 项：`/quota`、`/status`、`/alerts`、`/verify`、`/probe`、`/runs`、`/help`。前六项可简写为 `/q`、`/s`、`/a`、`/v`、`/p`、`/r`。关闭 `allowProbes` 时隐藏测试相关菜单和按钮。启用 `newApi.enabled` 后增加第 8 项 `/usage`（简写 `/u`）。
 
 日常操作点按钮即可，下表文字指令仍全部可用：
 
@@ -173,7 +175,9 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
 - `/verify` 列出可核验渠道。`/probe` 先选渠道，再选探针与档位。
 - 需要确认的操作附「✅ 一键确认」和「❌ 取消」，无需输入 6 位确认码。
 - 排队或运行中的任务附「⏹ 取消」按钮。
-- 渠道和探针选择按钮 5 分钟内有效，确认按钮 60 秒内有效，其余按钮 24 小时内有效。
+- `/status` 下方可进入告警、渠道健康、近期失败（1 小时或 24 小时）、熔断状态与最近操作、配额和 Token 用量。
+- `chatId` 为已授权私聊时，推送的告警附「📋 详情」和「✅ 确认止噪」。渠道在白名单且允许 fpd quick 时另附「🔍 快速核验」。恢复通知不附按钮。
+- 渠道、探针、快速核验和重跑按钮 5 分钟内有效，确认按钮 60 秒内有效，其余按钮 24 小时内有效。
 
 | 指令 | 用法与效果 |
 | --- | --- |
@@ -181,15 +185,18 @@ Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失�
 | `/quota`、`/quota 5h mc`、`/quota 7d` | 查询持久化窗口、年龄、重置时间及静默状态。使用窗口编号，隐藏账号与 PIN |
 | `/quota refresh` | 异步刷新并返回摘要，全局冷却 60 秒。刷新按正常规则触发或恢复告警 |
 | `/usage`、`/u 7d`、`/usage refresh` | New API Token 用量、请求数、RPM / TPM、前 5 个模型与前 8 个渠道，范围可选 24h（默认）、7d、30d。优先返回缓存，无缓存或刷新时异步拉取，全局冷却 15 秒 |
-| `/status` | 最近采集、过期窗口、丢弃计数、待发告警、本人任务与日预算 |
+| `/status` | 最近采集、过期窗口、丢弃计数、待发告警、本人任务与日预算，附下钻面板按钮 |
+| `/alerts`、`/a` | 按严重程度列出最多 5 条未恢复告警，可查看详情、确认止噪或发起核验。确认后停止新增告警并取消合并中的待发通知 |
 | `/silence 1`、`/silence 1 30`、`/silence 1 0` | 窗口 #1 静默 60 分钟（默认）、30 分钟或解除，允许 0–1440 分钟，均需确认。以当前 `/quota` 编号为准 |
 | `/probe`、`/probe ma`、`/probe ma ladder`、`/probe mc cache standard` | 渠道、探针、可选档位，缺少渠道或探针时用按钮选择。档位默认 quick。免费 quick 直接入队，付费或 standard 返回预估和确认按钮 |
 | `/verify`、`/verify mc` | 不带渠道时用按钮选择，带渠道等同 `/probe mc fpd quick`。工具和协议支持时调用外部行为核验，汇总注明实际执行情况 |
 | `/confirm 123456` | 一键确认的文字方式，60 秒内确认最新操作，连续输错 3 次失效。窗口、路由或估算发生变化时须重新申请 |
-| `/runs`、`/runs 128` | 最近 5 条本人 Telegram 任务或单条摘要。入队与终态单独回执，正常探针异常告警也可能出现 |
+| `/runs`、`/runs 128` | 最近 5 条本人 Telegram 任务或单条摘要，按钮可查看详情或重跑已结束的任务。重跑沿用原渠道、探针和档位，重新检查授权、冷却与预算，付费或 standard 仍须确认。入队与终态单独回执，正常探针异常告警也可能出现 |
 | `/cancel`、`/cancel 128` | 取消本人最近的活动任务或指定任务，只限本人 Telegram 任务。运行中取消仍会结算已消耗用量 |
 
 - `allowProbes`、`allowPaid` 分别控制测试和付费准入。禁用前者仍允许授权用户刷新与确认静默。禁止 deep、suite、front、自定义 URL 和模型。每人每分钟最多 10 条命令，同一人仅一个活动测试，同一渠道模型和探针默认冷却 60 秒。Telegram 最多两个活动任务，与 Web、CLI 和自动任务共用全局串行锁及 UTC 日预算（北京时间 08:00 重置），报价不占用额度。测试沿用现有证据、健康和告警逻辑，不改变 `autoPaid`、`autoDeep` 或熔断开关。
+- `allowControl` 默认关闭。它与 `newApi.enabled` 同时开启后，熔断面板为未关闭的已映射渠道提供「♻️ 恢复」。恢复先读取远端并显示预览，60 秒内确认后再次核对状态，有变化则取消，无变化才写入原始优先级和状态。`breaker.dryRun` 开启时不写入。
+- `dailyDigestHour` 默认 `null`（关闭）。设为 0–23 后，在该北京时间整点起的一小时内向每个授权私聊发送一次汇总，包含未恢复告警、配额窗口和 24 小时 Token 用量（需有 New API 缓存）。同一天不重复发送，服务在该小时内未运行则跳过当天。
 - 机器人仅需出站访问。首次启用或更换 bot ID 时跳过历史积压更新，之后从 SQLite 偏移续接。请在 `/_audit/health` 或 `/api/v3/metrics` 确认 `telegramCommands.initialized`、`menuRegistered` 和近期 `lastPollAt` 后再发送命令。长轮询 25 秒，HTTP 总超时 40 秒。409 暂停并复核 webhook，重复冲突终止接收，排除其他消费者后重启。服务不会删除 webhook。菜单仅在授权私聊的已有命令不同才更新。
 - 预览仅在发送前的待发队列含确认码，发送成功后清空正文。任务终态由后台从 SQLite 补发，网络中断可能导致相同编号回执重复。通过 `/runs` 核对。关停时先取消或等待 TG 队列清空，再关闭 `commands.enabled`。如回滚到旧版，恢复原私聊菜单及配置并保留数据库和备份。
 

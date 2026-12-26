@@ -1,16 +1,17 @@
 use super::{store::Reply, *};
 use crate::{
     config,
-    control::newapi,
+    control::{breaker, newapi},
     probes::{ProbeRunner, Request},
     quota, scheduler,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{fmt::Write, sync::OnceLock};
-const MENU: [(&str, &str); 7] = [
+const MENU: [(&str, &str); 8] = [
     ("quota", "查看或刷新 5h / 7d 配额"),
     ("usage", "New API Token 用量与渠道"),
     ("status", "系统状态与剩余预算"),
+    ("alerts", "查看并确认未恢复告警"),
     ("verify", "一键快速 FPD 核验"),
     ("probe", "引导选择渠道与探针"),
     ("runs", "查看或取消最近任务"),
@@ -18,6 +19,7 @@ const MENU: [(&str, &str); 7] = [
 ];
 pub(super) fn expand(s: &str) -> &str {
     match s {
+        "a" => "alerts",
         "q" => "quota",
         "u" => "usage",
         "s" => "status",
@@ -29,7 +31,21 @@ pub(super) fn expand(s: &str) -> &str {
 }
 pub(super) fn known(s: &str) -> bool {
     let s = expand(s);
-    MENU.iter().any(|v| v.0 == s) || matches!(s, "start" | "silence" | "confirm" | "cancel")
+    MENU.iter().any(|v| v.0 == s)
+        || matches!(
+            s,
+            "start"
+                | "silence"
+                | "confirm"
+                | "cancel"
+                | "alert"
+                | "ack"
+                | "channels"
+                | "breaker"
+                | "failures"
+                | "run"
+                | "rerun"
+        )
 }
 // Callback data maps onto the text commands, so both share the same checks.
 pub(super) fn decode(c: &Settings, data: &str) -> Option<Vec<String>> {
@@ -40,7 +56,18 @@ pub(super) fn decode(c: &Settings, data: &str) -> Option<Vec<String>> {
             .map(String::as_str)
     };
     let words = match parts[..] {
-        [k @ ("q" | "u" | "s" | "v" | "p" | "r")] => vec![expand(k)],
+        [k @ ("a" | "q" | "u" | "s" | "v" | "p" | "r")] => vec![expand(k)],
+        ["a", id] => vec!["alert", id],
+        ["ak", id] => vec!["ack", id],
+        ["st"] => vec!["status"],
+        ["ch"] => vec!["channels"],
+        ["ch", i] => vec!["channels", i],
+        ["b"] => vec!["breaker"],
+        ["bl"] => vec!["breaker", "log"],
+        ["br", i] => vec!["breaker", "restore", i],
+        ["fl", range @ ("1h" | "24h")] => vec!["failures", range],
+        ["rd", run] => vec!["run", run],
+        ["rr", run] => vec!["rerun", run],
         ["q", "r"] => vec!["quota", "refresh"],
         ["q", k @ ("5h" | "7d")] => vec!["quota", k],
         ["u", range @ ("24h" | "7d" | "30d")] => vec!["usage", range],
@@ -60,12 +87,191 @@ fn button(text: impl Into<String>, data: impl Into<String>) -> Value {
     json!({"text":text.into(),"callback_data":data.into()})
 }
 fn cancel_button(run: i64) -> Value {
-    json!([[button(format!("⏹ 取消 #{run}"), format!("cx:{run}"))]])
+    button(format!("⏹ 取消 #{run}"), format!("cx:{run}"))
+}
+fn grid(buttons: &[Value]) -> Vec<Value> {
+    buttons.chunks(3).map(|row| json!(row)).collect()
+}
+fn text_of(v: &Value) -> &str {
+    v.as_str().unwrap_or("-")
+}
+pub(super) fn redacted(v: &Value, limit: usize) -> String {
+    config::redact(text_of(v), "").chars().take(limit).collect()
+}
+fn incidents(
+    db: &Connection,
+    cfg: &ServerConfig,
+    filter: &str,
+    p: impl rusqlite::Params,
+) -> Result<Vec<Value>> {
+    let mut rows = storage::values(
+        db,
+        &format!(
+            "SELECT json_object('id',id,'severity',severity,'rule',rule_id,'channel',channel_slug,'model',model,
+            'occurrences',occurrences,'acked',acked,'state',state,'cleanStreak',clean_streak,
+            'message',message,'ts',ts,'updatedAt',updated_at)
+            FROM incidents WHERE {filter}"
+        ),
+        p,
+    )?;
+    if cfg.admin.mask_accounts == Some(true) {
+        for v in &mut rows {
+            if text_of(&v["rule"]).starts_with("QUOTA_") {
+                v["model"] = json!("配额账号（已隐藏）");
+            }
+        }
+    }
+    Ok(rows)
+}
+fn incident_text(v: &Value) -> String {
+    format!(
+        "#{} · {} · {}\n{} · {} · {} 次 · {}\n更新 {}",
+        v["id"],
+        notify::severity_label(text_of(&v["severity"])),
+        notify::rule_label(text_of(&v["rule"])),
+        v["channel"].as_str().unwrap_or("front"),
+        text_of(&v["model"]),
+        v["occurrences"].as_i64().unwrap_or(0),
+        if v["acked"] == 1 {
+            "已确认"
+        } else {
+            "未确认"
+        },
+        short_time(&v["updatedAt"])
+    )
+}
+fn health_text(c: &Value) -> String {
+    let latest = &c["latest"];
+    let mut text = text_of(&c["slug"]).to_owned();
+    if let Some(score) = latest["score"].as_u64() {
+        let status = match text_of(&latest["status"]) {
+            "HEALTHY" => "🟢 健康",
+            "DEGRADED" => "🟡 降级",
+            "CRITICAL" => "🔴 严重",
+            _ => "⚪ 数据不足",
+        };
+        let _ = write!(text, " · {score} 分 · {status}");
+    } else {
+        text.push_str(" · ⚪ 暂无评分");
+    }
+    if c["newApi"].is_object() {
+        let _ = write!(text, " · 24h {} tok", compact(&c["newApi"]["periodTokens"]));
+    }
+    text
+}
+fn breaker_state(v: &Value) -> &'static str {
+    match text_of(v) {
+        "Closed" => "🟢 正常",
+        "Open" => "🔴 已熔断",
+        "HalfOpen" => "🟡 半开探测",
+        _ => "⚪ 未知",
+    }
+}
+fn run_status(s: &str) -> &'static str {
+    match s {
+        "QUEUED" => "排队中",
+        "RUNNING" => "运行中",
+        "CANCELLING" => "正在取消，已产生用量仍会结算",
+        "CANCELLED" => "已取消",
+        "PASS" => "已通过",
+        "DEGRADED" => "降级",
+        "FAIL" => "未通过",
+        "INCONCLUSIVE" => "结论不足",
+        "SKIPPED_BUDGET" => "预算不足",
+        "SKIPPED_COOLDOWN" => "冷却中",
+        _ => "执行失败或中断",
+    }
 }
 fn quick_fpd(c: &Settings) -> bool {
     c.allow_probes
         && c.allowed_probes.contains(&Kind::Fpd)
         && c.allowed_tiers.contains(&Tier::Quick)
+}
+pub(super) const RESTORE_DENIED: &str = "熔断恢复未授权或渠道未映射";
+pub(super) fn controllable(cfg: &ServerConfig) -> bool {
+    cfg.new_api.enabled && cfg.notifications.telegram.commands.allow_control
+}
+pub(crate) fn alert_markup(tg: &Telegram, body: &Value) -> Option<Value> {
+    let c = &tg.commands;
+    let chat = alert_chat(tg)?;
+    let id = body["incidentId"].as_i64().filter(|id| *id > 0)?;
+    if !authorized(tg, chat, chat) || body["severity"] == "recovery" {
+        return None;
+    }
+    let mut row = vec![
+        button("📋 详情", format!("a:{id}")),
+        button("✅ 确认止噪", format!("ak:{id}")),
+    ];
+    if quick_fpd(c)
+        && let Some(i) = c
+            .allowed_channels
+            .iter()
+            .position(|s| body["channelSlug"] == *s)
+    {
+        row.push(button("🔍 快速核验", format!("v:{i}")));
+    }
+    Some(json!({"inline_keyboard":[row]}))
+}
+pub(super) fn restore_label(cfg: &ServerConfig, v: &Value) -> String {
+    let settings = |s: &Value| format!("优先级 {} / 状态 {}", s["priority"], s["status"]);
+    let mut text = format!(
+        "♻️ {} 熔断恢复预览\n当前 {}\n恢复为 {}",
+        text_of(&v["slug"]),
+        settings(&v["current"]),
+        settings(&v["intended"])
+    );
+    // An override that is not paused yet only gets paused by the first confirmation.
+    if cfg.breaker.dry_run {
+        text.push_str("\n演练模式，确认后不会写入 New API");
+    } else if v["paused"] == true {
+        text.push_str("\n⚠️ 自动控制已暂停，确认后将覆盖远端当前配置");
+    } else if v["decision"] == "MANUAL_OVERRIDE" {
+        text.push_str("\n⚠️ 远端配置已被改动，本次确认只会暂停自动控制，再次预览并确认后才会恢复");
+    }
+    text
+}
+pub(super) fn render_digest(db: &Connection, cfg: &ServerConfig) -> Result<Reply> {
+    let m = crate::web::metrics(db, None)?;
+    let mut text = format!(
+        "每日汇总 · {}（北京时间）\n🚨 未恢复告警 {} · 严重 / 高危 {}",
+        (chrono::Utc::now() + chrono::TimeDelta::hours(8)).format("%Y-%m-%d"),
+        m["openIncidents"],
+        m["openCriticalHigh"]
+    );
+    let mut row = vec![button("🚨 告警", "a"), button("📊 配额", "q")];
+    if cfg.quota.enabled {
+        let q = quota::list(db, cfg)?;
+        let items = q["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let (stale, valid): (Vec<_>, Vec<_>) = items.iter().partition(|w| w["stale"] == true);
+        let _ = write!(
+            text,
+            "\n📊 配额窗口 有效 {} / 过期 {} / 告警 {}",
+            valid.len(),
+            stale.len(),
+            valid.iter().filter(|w| w["alerted"] == true).count()
+        );
+    }
+    if cfg.new_api.enabled {
+        row.push(button("📊 Token 用量", "u:24h"));
+        if let Some(v) = newapi::cached_overview(cfg, "24h") {
+            let _ = write!(
+                text,
+                "\n📈 New API 24h {} tok（{} 次）",
+                compact(&v["summary"]["totalTokens"]),
+                v["summary"]["requests"]
+            );
+            for m in v["byModel"].as_array().into_iter().flatten().take(3) {
+                let _ = write!(
+                    text,
+                    "\n• {} · {} tok · {}次",
+                    text_of(&m["model"]),
+                    compact(&m["totalTokens"]),
+                    m["requests"]
+                );
+            }
+        }
+    }
+    Ok(Reply::buttons(text, json!([row])))
 }
 pub(super) fn menu(cfg: &ServerConfig) -> Value {
     let c = &cfg.notifications.telegram.commands;
@@ -387,12 +593,13 @@ impl Context<'_> {
     fn help(&self) -> Reply {
         let c = &self.bot.tg().commands;
         let mut text = String::from(
-            "模型审计 · 点按钮即可操作，时间均为北京时间\n/quota [5h|7d] [渠道] · /quota refresh 刷新\n/status 状态与预算\n/silence 窗口编号 [分钟]（默认 60，0 解除，最长 1440）\n/confirm 六位码（60 秒内）",
+            "模型审计 · 点按钮即可操作，时间均为北京时间\n/quota [5h|7d] [渠道] · /quota refresh 刷新\n/status 状态与预算\n/alerts 未恢复告警（快捷 /a）\n/silence 窗口编号 [分钟]（默认 60，0 解除，最长 1440）\n/confirm 六位码（60 秒内）",
         );
         let mut rows = vec![json!([
             button("📊 配额", "q"),
             button("🔄 刷新配额", "q:r"),
-            button("📈 状态", "s")
+            button("📈 状态", "s"),
+            button("🚨 告警", "a")
         ])];
         if self.bot.cfg.new_api.enabled {
             text.push_str("\n/usage [24h|7d|30d] New API Token 用量（快捷 /u）· /usage refresh 刷新");
@@ -513,10 +720,364 @@ impl Context<'_> {
     }
     fn runs(&self, run: Option<i64>) -> Result<Reply> {
         let text = summary(self.db, self.bot.id, self.user, run)?;
-        Ok(match self.active()? {
-            Some(n) if run.is_none_or(|r| r == n) => Reply::buttons(text, cancel_button(n)),
-            _ => Reply::text(text),
-        })
+        let details: Vec<_> = self
+            .own_runs(run)?
+            .into_iter()
+            .map(|n| button(format!("🔍 #{n}"), format!("rd:{n}")))
+            .collect();
+        if details.is_empty() {
+            return Ok(Reply::text(text));
+        }
+        let mut rows = grid(&details);
+        if let Some(n) = self.active()?
+            && run.is_none_or(|r| r == n)
+        {
+            rows.push(json!([cancel_button(n)]));
+        }
+        Ok(Reply::buttons(text, json!(rows)))
+    }
+    fn own_runs(&self, run: Option<i64>) -> Result<Vec<i64>> {
+        let mut stmt = self.db.prepare(
+            "SELECT r.id
+            FROM telegram_commands c
+            JOIN probe_runs r ON r.id=c.run_id
+            WHERE c.bot_id=?1
+            AND c.user_id=?2
+            AND c.chat_id=?2
+            AND (?3 IS NULL OR r.id=?3)
+            ORDER BY r.id DESC
+            LIMIT 5",
+        )?;
+        let rows = stmt
+            .query_map(params![self.bot.id, self.user, run], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(rows)
+    }
+    fn run_detail(&self, run: i64) -> Result<Reply> {
+        let back = button("⬅️ 返回任务", "r");
+        let detail = if self.own_runs(Some(run))?.is_empty() {
+            None
+        } else {
+            scheduler::detail(self.db, run)?
+        };
+        let Some(v) = detail else {
+            return Ok(Reply::buttons("暂无本人任务", json!([[back]])));
+        };
+        let mut text = summary(self.db, self.bot.id, self.user, Some(run))?;
+        let _ = write!(text, "模型 {}", text_of(&v["model"]));
+        for g in v["results"].as_array().into_iter().flatten() {
+            let _ = write!(
+                text,
+                "\n• {} · {} 分 · {}",
+                text_of(&g["probe"]),
+                g["score"].as_u64().unwrap_or(0),
+                run_status(text_of(&g["status"]))
+            );
+        }
+        let mut row = vec![];
+        match text_of(&v["status"]) {
+            "QUEUED" | "RUNNING" => row.push(cancel_button(run)),
+            "CANCELLING" => {}
+            _ if self.bot.tg().commands.allow_probes => {
+                row.push(button(format!("🔁 重跑 #{run}"), format!("rr:{run}")))
+            }
+            _ => {}
+        }
+        row.push(back);
+        Ok(Reply::buttons(text, json!([row])))
+    }
+    fn rerun(&self, run: i64) -> Result<Reply> {
+        let raw = self
+            .db
+            .query_row(
+                "SELECT request_json
+            FROM telegram_commands
+            WHERE bot_id=?1
+            AND user_id=?2
+            AND chat_id=?2
+            AND run_id=?3",
+                params![self.bot.id, self.user, run],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = raw else {
+            return Ok(Reply::text("暂无可重跑的本人任务"));
+        };
+        self.submit(serde_json::from_str(&raw)?, None)
+    }
+    fn probe_buttons(&self, slug: &Value) -> Vec<Value> {
+        let c = &self.bot.tg().commands;
+        c.allowed_channels
+            .iter()
+            .position(|s| *slug == *s)
+            .filter(|_| c.allow_probes)
+            .map(|i| {
+                vec![
+                    button("🔍 快速核验", format!("v:{i}")),
+                    button("🧪 探针", format!("p:{i}")),
+                ]
+            })
+            .unwrap_or_default()
+    }
+    fn alerts(&self) -> Result<Reply> {
+        let rows = incidents(
+            self.db,
+            &self.bot.cfg,
+            "state='open'
+            ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,
+            updated_at DESC,id DESC
+            LIMIT 5",
+            [],
+        )?;
+        let mut text = String::from(if rows.is_empty() {
+            "🟢 暂无未恢复告警"
+        } else {
+            "🚨 未恢复告警（按严重程度，最多 5 条）"
+        });
+        for v in &rows {
+            let _ = write!(text, "\n\n{}", incident_text(v));
+        }
+        let details: Vec<_> = rows
+            .iter()
+            .map(|v| button(format!("📋 #{}", v["id"]), format!("a:{}", v["id"])))
+            .collect();
+        let mut keys = grid(&details);
+        keys.push(json!([button("🔄 刷新", "a")]));
+        Ok(Reply::buttons(text, json!(keys)))
+    }
+    fn incident(&self, id: i64) -> Result<Reply> {
+        let back = json!([button("⬅️ 返回告警", "a")]);
+        let Some(v) = incidents(self.db, &self.bot.cfg, "id=?", [id])?.pop() else {
+            return Ok(Reply::buttons("告警不存在或已清理", json!([back])));
+        };
+        let open = v["state"] == "open";
+        let text = format!(
+            "{}\n首次 {} · {} · 连续正常 {} 次\n\n{}",
+            incident_text(&v),
+            short_time(&v["ts"]),
+            if open { "未恢复" } else { "已恢复" },
+            v["cleanStreak"],
+            redacted(&v["message"], 200)
+        );
+        let mut keys = vec![];
+        if open && v["acked"] != 1 {
+            keys.push(json!([button("✅ 确认止噪", format!("ak:{id}"))]));
+        }
+        let probes = self.probe_buttons(&v["channel"]);
+        if !probes.is_empty() {
+            keys.push(json!(probes));
+        }
+        keys.push(back);
+        Ok(Reply::buttons(text, json!(keys)))
+    }
+    fn ack(&self, id: i64) -> Result<Reply> {
+        let updated = self.db.execute(
+            "UPDATE incidents SET acked=1 WHERE id=? AND state='open'",
+            [id],
+        )?;
+        let text = if updated == 0 {
+            "告警不存在或已恢复，无需确认".into()
+        } else {
+            notify::cancel_pending(self.db, id, None)?;
+            format!("✅ 告警 #{id} 已确认，合并中的待发通知已取消")
+        };
+        Ok(Reply::buttons(text, json!([[button("⬅️ 返回告警", "a")]])))
+    }
+    fn channels(&self) -> Result<Reply> {
+        let list = crate::web::channels(self.db, &self.bot.cfg)?;
+        let mut text = String::from("📡 渠道健康");
+        let mut details = vec![];
+        for (i, c) in list.as_array().into_iter().flatten().enumerate().take(50) {
+            let _ = write!(text, "\n{}", health_text(c));
+            details.push(button(text_of(&c["slug"]), format!("ch:{i}")));
+        }
+        let mut keys = grid(&details);
+        keys.push(json!([button("🔄 刷新", "ch"), button("⬅️ 状态", "st")]));
+        Ok(Reply::buttons(text, json!(keys)))
+    }
+    fn channel_detail(&self, index: &str) -> Result<Reply> {
+        let back = json!([button("⬅️ 返回渠道", "ch")]);
+        let list = crate::web::channels(self.db, &self.bot.cfg)?;
+        let Some(c) = index.parse::<usize>().ok().and_then(|i| list.get(i)) else {
+            return Ok(Reply::buttons("渠道不存在", json!([back])));
+        };
+        let latest = &c["latest"];
+        let mut text = format!(
+            "📡 {}\n模型 {} · 覆盖率 {}% · 审计请求 {}",
+            health_text(c),
+            latest["model"].as_str().unwrap_or(text_of(&c["model"])),
+            latest["coverage"].as_u64().unwrap_or(0),
+            c["requests"]
+        );
+        let remote = &c["newApi"];
+        if remote.is_object() {
+            let _ = write!(
+                text,
+                "\nNew API {} · {} · 优先级 {} · 权重 {}\n24h {} 次 / {} tok · {} RPM / {} TPM",
+                text_of(&remote["name"]),
+                if remote["status"] == 1 {
+                    "已启用"
+                } else {
+                    "已禁用"
+                },
+                remote["priority"].as_i64().unwrap_or(0),
+                remote["weight"].as_i64().unwrap_or(0),
+                remote["periodRequests"].as_i64().unwrap_or(0),
+                compact(&remote["periodTokens"]),
+                compact(&remote["rpm"]),
+                compact(&remote["tpm"])
+            );
+        }
+        let mut keys = vec![];
+        let probes = self.probe_buttons(&c["slug"]);
+        if !probes.is_empty() {
+            keys.push(json!(probes));
+        }
+        keys.push(back);
+        Ok(Reply::buttons(text, json!(keys)))
+    }
+    fn breaker(&self) -> Result<Reply> {
+        let v = breaker::status(self.db, &self.bot.cfg, None)?;
+        let on = |key: &str| if v[key] == true { "开启" } else { "关闭" };
+        let mut text = format!(
+            "🔌 熔断器 {} · New API {} · 演练模式 {}",
+            on("breakerEnabled"),
+            on("newApiEnabled"),
+            on("dryRun")
+        );
+        let mapped: Vec<_> = v["channels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, c)| !c["newApiChannelId"].is_null())
+            .collect();
+        if mapped.is_empty() {
+            text.push_str("\n暂无已映射渠道");
+        }
+        let mut restores = vec![];
+        for (i, c) in mapped {
+            if controllable(&self.bot.cfg) && c["state"] != "Closed" {
+                restores.push(button(
+                    format!("♻️ 恢复 {}", text_of(&c["slug"])),
+                    format!("br:{i}"),
+                ));
+            }
+            let _ = write!(
+                text,
+                "\n\n{} · 渠道 #{} · {}{} · 失败 {} 次",
+                text_of(&c["slug"]),
+                c["newApiChannelId"],
+                breaker_state(&c["state"]),
+                if c["paused"] == true {
+                    " · 自动控制已暂停"
+                } else {
+                    ""
+                },
+                c["failures"]
+            );
+            for (label, s) in [("原始", &c["original"]), ("熔断写入", &c["applied"])] {
+                if s.is_object() {
+                    let _ = write!(
+                        text,
+                        "\n{label} 优先级 {} / 状态 {}",
+                        s["priority"], s["status"]
+                    );
+                }
+            }
+            if c["lastReason"] != "" {
+                let _ = write!(text, "\n原因 {}", redacted(&c["lastReason"], 120));
+            }
+        }
+        let mut keys = grid(&restores);
+        keys.push(json!([button("📜 最近操作", "bl"), button("🔄 刷新", "b")]));
+        Ok(Reply::buttons(text, json!(keys)))
+    }
+    fn restore(&self, index: &str) -> Result<Reply> {
+        let cfg = &self.bot.cfg;
+        let channel = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| cfg.channels.get(i))
+            .filter(|c| controllable(cfg) && c.new_api_channel_id.is_some());
+        let Some(c) = channel else {
+            return Ok(Reply::text(RESTORE_DENIED));
+        };
+        self.db.execute(
+            "UPDATE telegram_commands
+            SET action='breaker_preview',state='refresh',scope=?
+            WHERE bot_id=?
+            AND update_id=?",
+            params![c.slug, self.bot.id, self.uid],
+        )?;
+        Ok(Reply::text(format!(
+            "正在获取 {} 的熔断恢复预览，请稍候…",
+            c.slug
+        )))
+    }
+    fn breaker_log(&self) -> Result<Reply> {
+        let log = storage::control_log(self.db)?;
+        let rows = log.as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut text = String::from("📜 最近熔断操作");
+        if rows.is_empty() {
+            text.push_str("\n暂无记录");
+        }
+        for v in rows.iter().take(5) {
+            let _ = write!(
+                text,
+                "\n\n{} · {} · {}\n{} · {}",
+                short_time(&v["ts"]),
+                text_of(&v["channelSlug"]),
+                notify::rule_label(text_of(&v["action"])),
+                breaker_state(&v["state"]),
+                redacted(&v["reason"], 120)
+            );
+        }
+        Ok(Reply::buttons(text, json!([[button("⬅️ 返回熔断", "b")]])))
+    }
+    fn failures(&self, range: &str) -> Result<Reply> {
+        let (seconds, title) = if range == "1h" {
+            (3600, "1 小时")
+        } else {
+            (86400, "24 小时")
+        };
+        // The date bound lets SQLite use the text index. The epoch check is exact.
+        let rows = storage::values(
+            self.db,
+            "SELECT json_object('channel',channel,'class',class,'count',count(*))
+            FROM (SELECT coalesce(channel_slug,'front') AS channel,
+            CASE WHEN status=429 THEN '限流' WHEN status>=500 THEN '上游错误'
+            WHEN status>=400 THEN '请求错误' ELSE '连接或响应异常' END AS class
+            FROM audits
+            WHERE ts>=date('now','-2 days')
+            AND unixepoch(ts)>=unixepoch()-?
+            AND (error_schema IS NOT NULL OR status>=500 OR status=429))
+            GROUP BY channel,class
+            ORDER BY count(*) DESC,channel,class
+            LIMIT 30",
+            [seconds],
+        )?;
+        let mut text = format!("❌ 近 {title}失败统计");
+        if rows.is_empty() {
+            text.push_str("\n暂无失败请求");
+        }
+        for v in rows {
+            let _ = write!(
+                text,
+                "\n• {} · {} · {} 次",
+                text_of(&v["channel"]),
+                text_of(&v["class"]),
+                v["count"]
+            );
+        }
+        Ok(Reply::buttons(
+            text,
+            json!([
+                [button("1小时", "fl:1h"), button("24小时", "fl:24h")],
+                [button("🚨 告警", "a"), button("⬅️ 状态", "st")]
+            ]),
+        ))
     }
     fn channel<'a>(&'a self, s: &'a str) -> &'a str {
         self.bot.tg().commands.aliases.get(s).map_or(s, |v| v)
@@ -533,13 +1094,46 @@ impl Context<'_> {
                 let stale = items.iter().filter(|v| v["stale"] == true).count();
                 let m = crate::web::metrics(db, None)?;
                 let active:i64=db.query_row("SELECT count(*) FROM telegram_commands WHERE bot_id=? AND user_id=? AND state='active'",params![id,self.user],|r|r.get(0))?;
-                Ok(Reply::text(format!(
+                let text = format!(
                     "配额有效 {} / 过期 {stale} · 最近成功 {}\n写入丢弃 {} · 待发告警 {} · 本人任务 {active}\n今日剩余 {tokens} tokens / 费用 {cost:.4}（北京时间 08:00 重置）",
                     items.len() - stale,
                     short_time(&q["poll"]["lastSuccess"]),
                     super::WRITER.get().map_or(0, |w| w.total()),
                     m["pending"]
-                )))
+                );
+                let mut row = vec![button("🔌 熔断状态", "b"), button("📊 配额", "q")];
+                if cfg.new_api.enabled {
+                    row.push(button("📊 Token 用量", "u:24h"));
+                }
+                Ok(Reply::buttons(
+                    text,
+                    json!([
+                        [
+                            button(format!("🚨 告警 {}", m["openIncidents"]), "a"),
+                            button("📡 渠道健康", "ch"),
+                            button("❌ 近期失败", "fl:1h")
+                        ],
+                        row
+                    ]),
+                ))
+            }
+            ["alerts", ..] => self.alerts(),
+            ["channels"] => self.channels(),
+            ["channels", index] => self.channel_detail(index),
+            ["breaker"] => self.breaker(),
+            ["breaker", "log"] => self.breaker_log(),
+            ["breaker", "restore", index] => self.restore(index),
+            ["failures", range @ ("1h" | "24h")] => self.failures(range),
+            [cmd @ ("alert" | "ack" | "run" | "rerun"), raw] => {
+                let Ok(n) = raw.trim_start_matches('#').parse::<i64>() else {
+                    return Ok(Reply::text("请输入有效编号"));
+                };
+                match *cmd {
+                    "alert" => self.incident(n),
+                    "ack" => self.ack(n),
+                    "run" => self.run_detail(n),
+                    _ => self.rerun(n),
+                }
             }
             ["quota", "refresh"] => {
                 if !cfg.quota.enabled {
@@ -693,7 +1287,7 @@ impl Context<'_> {
             params![self.bot.id, self.user],
         )?)
     }
-    fn preview(&self, request: Value, est: Value, label: String) -> Result<Reply> {
+    pub(super) fn preview(&self, request: Value, est: Value, label: String) -> Result<Reply> {
         let id = self.bot.id;
         let code = format!("{:06}", rand::random_range(0..1_000_000));
         let hash = digest(id, self.user, &code);
@@ -783,6 +1377,19 @@ impl Context<'_> {
                 format!("窗口 #{w} 已静默 {m} 分钟")
             }));
         }
+        if let Some(slug) = v["breakerRestore"].as_str() {
+            if !controllable(&self.bot.cfg) {
+                return Ok(Reply::text(RESTORE_DENIED));
+            }
+            db.execute(
+                "UPDATE telegram_commands
+            SET action='breaker_apply',state='refresh',scope=?
+            WHERE bot_id=?
+            AND update_id=?",
+                params![slug, id, uid],
+            )?;
+            return Ok(Reply::text(format!("正在执行 {slug} 熔断恢复，请稍候…")));
+        }
         self.submit(serde_json::from_value(v)?, Some((uid, estimate)))
     }
     fn probe(&self, ch: &str, k: &str, t: &str) -> Result<Reply> {
@@ -865,7 +1472,7 @@ impl Context<'_> {
             format!(
                 "已排队 #{run} · {label}\n执行前复核预算。查看 /runs {run}　取消 /cancel {run}"
             ),
-            cancel_button(run),
+            json!([[cancel_button(run)]]),
         ))
     }
 }
@@ -893,19 +1500,7 @@ pub(super) fn summary(db: &Connection, bot: i64, user: i64, run: Option<i64>) ->
     )?;
     let mut out = String::new();
     for v in rows {
-        let status = match v["status"].as_str().unwrap_or("") {
-            "QUEUED" => "排队中",
-            "RUNNING" => "运行中",
-            "CANCELLING" => "正在取消，已产生用量仍会结算",
-            "CANCELLED" => "已取消",
-            "PASS" => "已通过",
-            "DEGRADED" => "降级",
-            "FAIL" => "未通过",
-            "INCONCLUSIVE" => "结论不足",
-            "SKIPPED_BUDGET" => "预算不足",
-            "SKIPPED_COOLDOWN" => "冷却中",
-            _ => "执行失败或中断",
-        };
+        let status = run_status(text_of(&v["status"]));
         let _ = writeln!(
             out,
             "#{} · {} {} {} · {status}",

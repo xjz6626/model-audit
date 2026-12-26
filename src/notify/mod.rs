@@ -199,7 +199,11 @@ impl Telegram {
         if let Some(ts) = body["ts"].as_str().filter(|s| !s.is_empty()) {
             text.push_str(&format!("\n时间：{} (UTC+8)", crate::config::bjt(ts)));
         }
-        self.message(&self.chat_id, text)
+        let mut msg = self.message(&self.chat_id, text);
+        if let Some(markup) = crate::telegram::alert_markup(self, body) {
+            msg["reply_markup"] = markup;
+        }
+        msg
     }
     pub(crate) fn message(&self, chat: &Value, text: String) -> Value {
         let mut payload = json!({"chat_id":chat});
@@ -880,6 +884,22 @@ fn telegram_modes_preserve_chinese_and_escape_dynamic_fields() -> Result<()> {
     let text = md["text"].as_str().unwrap();
     assert!(text.contains(r"恢复 <&\> \[x\]\!\\\."));
     assert!(text.contains(r"a\_b") && text.contains(r"QUOTA\_5H\_HIGH"));
+    Ok(())
+}
+
+#[test]
+fn telegram_alert_buttons_need_an_incident() -> Result<()> {
+    let tg = crate::config::parse_config(
+        r#"{"notify":{"telegram":{"enabled":true,"chatId":"42","commands":{"enabled":true}}}}"#,
+    )?
+    .notifications
+    .telegram;
+    let mut body = json!({"type":"MODEL_MISMATCH","severity":"high"});
+    assert!(tg.payload(&body).get("reply_markup").is_none());
+    body["incidentId"] = json!(7);
+    let row = &tg.payload(&body)["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(row[0]["callback_data"], "a:7");
+    assert_eq!(row[1]["callback_data"], "ak:7");
     Ok(())
 }
 
