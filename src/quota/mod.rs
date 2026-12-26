@@ -1,5 +1,7 @@
 use crate::{
-    config, notify, storage,
+    config, notify,
+    scheduler::blocking,
+    storage,
     types::{AlertType, ServerConfig, Severity},
 };
 use anyhow::{Context, Result, ensure};
@@ -7,7 +9,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+// Sources that report now + remaining move resetsAt slightly on every poll.
+const RESET_JITTER_SECONDS: i64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -18,6 +26,8 @@ pub struct Settings {
     pub threshold_percent: f64,
     pub recover_percent: f64,
     pub providers: Vec<String>,
+    #[serde(default)]
+    pub channel_pools: std::collections::BTreeMap<String, String>,
 }
 
 pub fn validate(cfg: &ServerConfig) -> Result<()> {
@@ -25,6 +35,13 @@ pub fn validate(cfg: &ServerConfig) -> Result<()> {
     if !q.enabled {
         return Ok(());
     }
+    ensure!(
+        q.channel_pools
+            .iter()
+            .all(|(slug, pool)| !pool.trim().is_empty()
+                && cfg.channels.iter().any(|c| c.slug == *slug)),
+        "配额池映射无效"
+    );
     let url = reqwest::Url::parse(&q.source_url)?;
     ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -96,12 +113,11 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
 
 pub fn classify_window(name: &str) -> Option<WindowKind> {
     let lower = name.trim().to_ascii_lowercase();
-    if contains_token(&lower, "5h") || contains_token(&lower, "5 hour") {
+    let any = |tokens: &[&str]| tokens.iter().any(|t| contains_token(&lower, t));
+    // "5h" and "7d" also cover "5hour" and "7day".
+    if any(&["5h", "5 hour", "5-hour"]) {
         Some(WindowKind::FiveHour)
-    } else if contains_token(&lower, "7d")
-        || contains_token(&lower, "7 day")
-        || lower.contains("weekly")
-    {
+    } else if any(&["7d", "7 day", "7-day"]) || lower == "week" || lower.contains("weekly") {
         Some(WindowKind::SevenDay)
     } else {
         None
@@ -149,6 +165,14 @@ pub struct WindowQuota {
 }
 
 fn resolve_channel(cfg: &ServerConfig, provider: &str) -> String {
+    if let Some((slug, _)) = cfg
+        .quota
+        .channel_pools
+        .iter()
+        .find(|(_, pool)| pool.eq_ignore_ascii_case(provider))
+    {
+        return slug.clone();
+    }
     let prefix = format!("{provider}/");
     if let Some(c) = cfg.channels.iter().find(|c| {
         c.model.as_deref().is_some_and(|m| {
@@ -168,7 +192,8 @@ fn format_reset(resets_at: Option<&str>) -> String {
     }
 }
 
-fn resets_advanced(prev: Option<&str>, current: Option<&str>) -> bool {
+// Sources recompute resetsAt per poll, so a few seconds of drift is not a new window.
+fn resets_advanced(prev: Option<&str>, current: Option<&str>, now_epoch: i64) -> bool {
     let (Some(a), Some(b)) = (prev, current) else {
         return false;
     };
@@ -178,7 +203,8 @@ fn resets_advanced(prev: Option<&str>, current: Option<&str>) -> bool {
     let Ok(tb) = DateTime::parse_from_rfc3339(b) else {
         return false;
     };
-    tb > ta
+    let advance = (tb - ta).num_seconds();
+    advance > 30 || (advance > 0 && now_epoch >= ta.timestamp())
 }
 
 fn monitored(cfg: &ServerConfig, provider: &str) -> bool {
@@ -209,12 +235,17 @@ pub fn evaluate_entries(
     let recover = cfg.quota.recover_percent;
     tx.execute("DELETE FROM quota_current", [])?;
     let mut samples = std::collections::BTreeMap::new();
+    let mut unmatched = 0;
+    let mut invalid = 0;
+    tx.execute("DELETE FROM quota_samples WHERE ts<?", [now_epoch - 86400])?;
     for entry in entries {
         if entry.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+            invalid += 1;
             continue;
         }
         let provider = entry.provider.trim();
         if provider.is_empty() {
+            invalid += 1;
             continue;
         }
         if !monitored(cfg, provider) {
@@ -233,13 +264,16 @@ pub fn evaluate_entries(
             .or(entry.pin.as_deref().map(str::trim))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(provider_name);
+        let mut matched = false;
         for win in &entry.windows {
             let Some(kind) = classify_window(&win.name) else {
                 continue;
             };
-            if !(0.0..=100.0).contains(&win.used) {
+            if !win.used.is_finite() || win.used < 0.0 {
+                invalid += 1;
                 continue;
             }
+            matched = true;
             let key = format!("{provider}::{account}::{}", kind.code());
             // 同一快照内同账号同类窗口只判定一次，以使用率最高者为准。
             let sample =
@@ -250,12 +284,22 @@ pub fn evaluate_entries(
                 *sample = (provider, provider_name, account, kind, win);
             }
         }
+        if !matched {
+            unmatched += 1
+        }
     }
+    tx.execute("INSERT INTO quota_poll(source_id,last_success,failures,bad_rows,unmatched) VALUES('magpie',?,0,?,?) ON CONFLICT(source_id) DO UPDATE SET last_success=excluded.last_success,failures=0,bad_rows=excluded.bad_rows,unmatched=excluded.unmatched",params![now_ts,invalid,unmatched])?;
     for (key, (provider, provider_name, account, kind, win)) in samples {
         tx.execute("INSERT INTO quota_current(key) VALUES(?)", [&key])?;
         let channel_slug = resolve_channel(cfg, provider);
         let model_label = label(provider_name, account);
         let used = win.used;
+        tx.execute("INSERT OR IGNORE INTO quota_samples(key,ts,used,reset) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM quota_samples WHERE key=?1 AND ts>?2-300 AND (reset IS ?4 OR abs(unixepoch(reset)-unixepoch(?4))<=?5))",params![key,now_epoch,used,win.resets_at,RESET_JITTER_SECONDS])?;
+        let muted = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quota_silence WHERE key=? AND until_epoch>?)",
+            params![key, now_epoch],
+            |r| r.get::<_, bool>(0),
+        )?;
         let remaining = win
             .remaining
             .filter(|v| v.is_finite())
@@ -289,7 +333,11 @@ pub fn evaluate_entries(
         let alerted = if was_alerted {
             let clean = !over_limit
                 && (used <= recover
-                    || resets_advanced(prev_resets.as_deref(), win.resets_at.as_deref()));
+                    || resets_advanced(
+                        prev_resets.as_deref(),
+                        win.resets_at.as_deref(),
+                        now_epoch,
+                    ));
             !storage::recovery_ready(&tx, Some(&channel_slug), &model_label, rule_str, clean)?
         } else {
             over_limit
@@ -316,58 +364,84 @@ pub fn evaluate_entries(
             String::new()
         };
         if alerted != was_alerted {
-            transitions += 1;
-            let (id, severity) = if alerted {
+            let transition = if alerted {
                 tx.execute(
                     "INSERT INTO incidents(channel_slug,model,rule_id,state,severity,ts,updated_at,occurrences,message)
                      VALUES(?,?,?,'open','high',?,?,1,?)",
                     params![channel_slug,model_label,rule_str,now_ts,now_ts,msg],
                 )?;
-                (tx.last_insert_rowid(), Severity::High)
+                Some((tx.last_insert_rowid(), Severity::High))
             } else {
-                let id = tx.query_row(
+                tx.query_row(
                     "UPDATE incidents SET state='recovered',updated_at=?,message=?
                      WHERE channel_slug=? AND model=? AND rule_id=? AND state='open' RETURNING id",
                     params![now_ts, msg, channel_slug, model_label, rule_str],
                     |r| r.get(0),
-                )?;
-                (id, Severity::Recovery)
+                )
+                .optional()?
+                .map(|id| (id, Severity::Recovery))
             };
-            let payload = json!({
-                "ts": now_ts,
-                "type": rule_str,
-                "severity": severity,
-                "channelSlug": channel_slug,
-                "model": model_label,
-                "message": msg,
-                "quota": {
-                    "provider": provider,
-                    "providerName": provider_name,
-                    "account": account,
-                    "window": kind.code(),
-                    "usedPercent": used,
-                    "remainingPercent": remaining,
-                    "resetsAt": win.resets_at
-                }
-            })
-            .to_string();
-            tx.execute(
+            let had_deferred = tx.execute("DELETE FROM quota_deferred WHERE key=?", [&key])? > 0;
+            if let Some((id, severity)) = transition {
+                transitions += 1;
+                let payload = json!({
+                    "ts": now_ts,
+                    "type": rule_str,
+                    "severity": severity,
+                    "channelSlug": channel_slug,
+                    "model": model_label,
+                    "message": msg,
+                    "quota": {
+                        "provider": provider,
+                        "providerName": provider_name,
+                        "account": account,
+                        "window": kind.code(),
+                        "usedPercent": used,
+                        "remainingPercent": remaining,
+                        "resetsAt": win.resets_at
+                    }
+                })
+                .to_string();
+                tx.execute(
                     "INSERT INTO evidence(ts,source,channel_slug,model,rule_id,payload) VALUES(?,'quota',?,?,?,?)",
                     params![now_ts, channel_slug, model_label, rule_str, payload],
                 )?;
-            notify::enqueue(
-                &tx,
-                &cfg.notifications,
-                Some(id),
-                severity,
-                &payload,
-                now_epoch,
-            )?;
+                // A deferred row at recovery is this incident's alert, which was never sent.
+                if alerted || !had_deferred {
+                    if muted {
+                        tx.execute(
+                            "INSERT INTO quota_deferred VALUES(?,?,?)",
+                            params![key, id, payload],
+                        )?;
+                    } else {
+                        notify::enqueue(
+                            &tx,
+                            &cfg.notifications,
+                            Some(id),
+                            severity,
+                            &payload,
+                            now_epoch,
+                        )?;
+                    }
+                }
+            }
         } else if alerted {
             tx.execute("UPDATE incidents SET updated_at=?,message=? WHERE channel_slug=? AND model=? AND rule_id=? AND state='open'",
                     params![now_ts,msg,channel_slug,model_label,rule_str])?;
         }
 
+        if !muted {
+            if let Some((id,text))=tx.query_row("SELECT d.incident_id,d.payload FROM quota_deferred d JOIN incidents i ON i.id=d.incident_id WHERE d.key=? AND i.acked=0",[&key],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()? {
+                let mut payload:Value=serde_json::from_str(&text)?;
+                let severity=if alerted{Severity::High}else{Severity::Recovery};
+                payload["ts"]=json!(now_ts);payload["model"]=json!(model_label);payload["channelSlug"]=json!(channel_slug);
+                payload["message"]=json!(format!("静默结束，{}配额{}，当前使用 {used:.1}%，预计重置：{reset}",kind.label_zh(),if alerted{"仍在告警中"}else{"已恢复"}));
+                payload["quota"]["usedPercent"]=json!(used);payload["quota"]["remainingPercent"]=json!(remaining);payload["quota"]["resetsAt"]=json!(win.resets_at);
+                notify::enqueue(&tx,&cfg.notifications,Some(id),severity,&payload.to_string(),now_epoch)?;
+            }
+            tx.execute("DELETE FROM quota_deferred WHERE key=?", [&key])?;
+            tx.execute("DELETE FROM quota_silence WHERE key=?", [&key])?;
+        }
         tx.execute(
                 "INSERT INTO quota_states(key,provider,provider_name,channel_slug,account,window_kind,window_name,alerted,used_pct,remaining_pct,resets_at,alerted_resets_at,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
@@ -403,7 +477,7 @@ pub fn evaluate_entries(
     Ok(transitions)
 }
 
-fn parse_entries(data: &[u8]) -> Result<Vec<ProviderQuota>> {
+fn parse_entries(data: &[u8]) -> Result<(Vec<ProviderQuota>, usize)> {
     let rows = match serde_json::from_slice(data).context("配额响应格式无效")? {
         QuotaResponse::Envelope(e) => {
             ensure!(e.error.is_none(), "配额来源返回错误");
@@ -416,21 +490,37 @@ fn parse_entries(data: &[u8]) -> Result<Vec<ProviderQuota>> {
         .into_iter()
         .filter_map(|row| serde_json::from_value(row).ok())
         .collect();
-    ensure!(count == 0 || !entries.is_empty(), "配额账号格式无效");
-    Ok(entries)
+    let bad = count - entries.len();
+    Ok((entries, bad))
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .build()?)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
-pub async fn poll_once(cfg: &ServerConfig, client: &reqwest::Client) -> Result<usize> {
+pub async fn poll_once(cfg: &Arc<ServerConfig>, client: &reqwest::Client) -> Result<usize> {
     static POLL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = POLL.lock().await;
+    let result = fetch(cfg, client).await;
+    if result.is_err() {
+        blocking(|| {
+            storage::open()?.execute("INSERT INTO quota_poll(source_id,failures) VALUES('magpie',1) ON CONFLICT(source_id) DO UPDATE SET failures=failures+1",[])?;
+            Ok(())
+        })
+        .await?;
+    }
+    result
+}
+async fn fetch(cfg: &Arc<ServerConfig>, client: &reqwest::Client) -> Result<usize> {
     let mut resp = client
         .get(&cfg.quota.source_url)
         .send()
@@ -450,24 +540,38 @@ pub async fn poll_once(cfg: &ServerConfig, client: &reqwest::Client) -> Result<u
         );
         data.extend_from_slice(&chunk);
     }
-    let entries = parse_entries(&data)?;
-    let mut db = storage::open()?;
-    evaluate_entries(
-        &mut db,
-        cfg,
-        &entries,
-        &config::now(),
-        Utc::now().timestamp(),
-    )
+    let (entries, bad) = parse_entries(&data)?;
+    let cfg = cfg.clone();
+    blocking(move || {
+        let mut db = storage::open()?;
+        if entries.is_empty() && bad > 0 {
+            db.execute("INSERT INTO quota_poll(source_id,bad_rows) VALUES('magpie',?) ON CONFLICT(source_id) DO UPDATE SET bad_rows=excluded.bad_rows",[bad])?;
+            anyhow::bail!("配额账号格式无效")
+        }
+        let transitions = evaluate_entries(
+            &mut db,
+            &cfg,
+            &entries,
+            &config::now(),
+            Utc::now().timestamp(),
+        )?;
+        if bad > 0 {
+            db.execute(
+                "UPDATE quota_poll SET bad_rows=bad_rows+? WHERE source_id='magpie'",
+                [bad],
+            )?;
+        }
+        Ok(transitions)
+    })
+    .await
 }
 
-pub async fn check_now(cfg: &ServerConfig) -> Result<Value> {
+pub async fn check_now(cfg: &Arc<ServerConfig>) -> Result<Value> {
     if cfg.quota.enabled {
-        let client = http_client()?;
-        poll_once(cfg, &client).await?;
+        poll_once(cfg, &http_client()?).await?;
     }
-    let db = storage::open()?;
-    list(&db, cfg)
+    let cfg = cfg.clone();
+    blocking(move || list(&storage::open()?, &cfg)).await
 }
 
 pub fn list(db: &Connection, cfg: &ServerConfig) -> Result<Value> {
@@ -477,7 +581,7 @@ pub fn list(db: &Connection, cfg: &ServerConfig) -> Result<Value> {
     let mut items = storage::values(
         db,
         "SELECT json_object(
-            'key', key,
+            'key', key,'id',rowid,'sourceId','magpie','ageSeconds',max(0,unixepoch()-unixepoch(updated_at)),'silentUntil',(SELECT until_epoch FROM quota_silence z WHERE z.key=quota_states.key AND until_epoch>unixepoch()),
             'provider', provider,
             'providerName', provider_name,
             'channelSlug', channel_slug,
@@ -490,12 +594,45 @@ pub fn list(db: &Connection, cfg: &ServerConfig) -> Result<Value> {
             'resetsAt', resets_at,
             'stale', CASE WHEN key NOT IN (SELECT key FROM quota_current) OR unixepoch()-unixepoch(updated_at)>? THEN json('true') ELSE json('false') END,
             'updatedAt', updated_at
-        ) FROM quota_states ORDER BY provider, account, window_kind",
-        [cfg.quota.poll_seconds*2+15],
+        ) FROM quota_states ORDER BY alerted DESC,used_pct DESC,resets_at",
+        [cfg.quota.poll_seconds.min(3600)*2+15],
     )?;
     items.retain(|item| cfg.quota.enabled && monitored(cfg, item["provider"].as_str().unwrap()));
+    let poll=storage::values(db,"SELECT json_object('sourceId',source_id,'lastSuccess',last_success,'failures',failures,'badRows',bad_rows,'unmatched',unmatched) FROM quota_poll WHERE source_id='magpie'",[])?.pop();
+    let now = Utc::now().timestamp();
+    for item in &mut items {
+        let key = item["key"].as_str().unwrap().to_owned();
+        let slug = item["channelSlug"].as_str().unwrap().to_owned();
+        let mapped = cfg.channels.iter().find(|c| c.slug == slug);
+        item["mapping"] = json!(if cfg.quota.channel_pools.contains_key(&slug) {
+            "explicit"
+        } else if mapped.is_some() {
+            "model"
+        } else {
+            "provider"
+        });
+        item["status"] = json!(if item["stale"] == true {
+            "stale"
+        } else if item["alerted"] == true {
+            "alert"
+        } else {
+            "normal"
+        });
+        if item["stale"] == false {
+            item["forecast"] = forecast(db, &key, item["resetsAt"].as_str(), now)?;
+            if item["alerted"] == true || item["usedPercent"].as_f64().unwrap() >= 75. {
+                item["alternative"] = alternative(db, cfg, &slug, now)?;
+            }
+        }
+        if cfg.admin.mask_accounts == Some(true) {
+            item["account"] = json!(format!("账号 #{}", item["id"]));
+            item["key"] = Value::Null;
+            item["providerName"] = item["provider"].clone();
+            item["windowName"] = item["windowKind"].clone();
+        }
+    }
     Ok(json!({
-        "enabled": cfg.quota.enabled,
+        "enabled": cfg.quota.enabled,"poll":poll,"status":if !cfg.quota.enabled{"disabled"}else if items.is_empty(){"unknown"}else if items.iter().all(|v|v["stale"]==true){"stale"}else{"available"},
         "sourceUrl":source,
         "pollSeconds": cfg.quota.poll_seconds,
         "thresholdPercent": cfg.quota.threshold_percent,
@@ -533,6 +670,91 @@ pub fn start(cfg: Arc<ServerConfig>) -> Result<()> {
     Ok(())
 }
 
+pub fn silence(db: &Connection, id: i64, minutes: u32) -> Result<Value> {
+    ensure!(minutes <= 1440, "静默最长 24 小时");
+    let until = Utc::now().timestamp() + i64::from(minutes) * 60;
+    ensure!(db.execute("INSERT INTO quota_silence(key,until_epoch) SELECT key,? FROM quota_states WHERE rowid=? ON CONFLICT(key) DO UPDATE SET until_epoch=excluded.until_epoch",params![until,id])?==1,"窗口不存在");
+    Ok(json!({"id":id,"silentUntil":until}))
+}
+fn forecast(db: &Connection, key: &str, reset: Option<&str>, now: i64) -> Result<Value> {
+    let Some(end) = reset
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp())
+        .filter(|&v| v > now)
+    else {
+        return Ok(Value::Null);
+    };
+    let mut stmt=db.prepare_cached("SELECT ts,used FROM quota_samples WHERE key=? AND (reset=? OR abs(unixepoch(reset)-?)<=?) AND ts>=? ORDER BY ts DESC LIMIT 25")?;
+    let samples = stmt
+        .query_map(
+            params![key, reset, end, RESET_JITTER_SECONDS, now - 7200],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if samples.len() < 4
+        || samples
+            .windows(2)
+            .any(|w| w[0].0 - w[1].0 > 900 || w[0].1 < w[1].1)
+    {
+        return Ok(Value::Null);
+    }
+    let (ts, used) = samples[0];
+    let (start, base) = *samples.last().unwrap();
+    if ts - start < 900 || used - base < 1. || now - ts > 900 || used >= 100. {
+        return Ok(Value::Null);
+    }
+    let rate = (used - base) / (ts - start) as f64;
+    let eta = ts + ((100. - used) / rate).ceil() as i64;
+    if eta <= now || eta >= end {
+        return Ok(Value::Null);
+    }
+    let spreading = samples.windows(2).filter(|w| w[0].1 > w[1].1).count();
+    Ok(
+        json!({"exhaustAt":eta,"samples":samples.len(),"confidence":if samples.len()>=8 && spreading*2>=samples.len(){"medium"}else{"low"}}),
+    )
+}
+fn alternative(db: &Connection, cfg: &ServerConfig, slug: &str, now: i64) -> Result<Value> {
+    let pool = |c: &crate::types::ChannelConfig| {
+        cfg.quota.channel_pools.get(&c.slug).cloned().or_else(|| {
+            c.model
+                .as_ref()?
+                .split_once('/')
+                .map(|(p, _)| p.to_ascii_lowercase())
+        })
+    };
+    let Some(current) = cfg.channels.iter().find(|c| c.slug == slug) else {
+        return Ok(Value::Null);
+    };
+    let (Some(model), Some(origin)) = (current.model.as_deref(), pool(current)) else {
+        return Ok(Value::Null);
+    };
+    let canonical = crate::identity::canonical(model);
+    let mut best = Value::Null;
+    for c in &cfg.channels {
+        let Some(other) = pool(c) else { continue };
+        if !monitored(cfg, &other)
+            || other.eq_ignore_ascii_case(&origin)
+            || c.slug == slug
+            || !c
+                .model
+                .as_ref()
+                .is_some_and(|m| crate::identity::canonical(m) == canonical)
+        {
+            continue;
+        }
+        let healthy:Option<u64>=db.query_row("SELECT json_extract(payload,'$.score') FROM (SELECT payload,ts FROM health_snapshots WHERE channel_slug=? AND model=? ORDER BY id DESC LIMIT 1) WHERE unixepoch(ts) BETWEEN ? AND ? AND json_extract(payload,'$.coverage')>=60",params![c.slug,canonical,now-900,now],|r|r.get(0)).optional()?;
+        let Some(score) = healthy.filter(|&v| v >= 90 && v > best["score"].as_u64().unwrap_or(0))
+        else {
+            continue;
+        };
+        let ready:bool=db.query_row("SELECT coalesce(max(alerted OR used_pct>=75 OR key NOT IN (SELECT key FROM quota_current) OR unixepoch(updated_at)<?),1)=0 FROM quota_states WHERE channel_slug=?",params![now-(cfg.quota.poll_seconds as i64*2+15),c.slug],|r|r.get(0))?;
+        if ready {
+            best = json!({"channel":c.slug,"score":score,"model":canonical})
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +790,40 @@ mod tests {
     }
 
     #[test]
+    fn alternative_requires_current_pool_and_latest_score() -> Result<()> {
+        let mut cfg = config::parse_config(
+            r#"{"quota":{"enabled":true,"channelPools":{"main":"codex","spare":"other"}},"channels":[{"slug":"main","upstream":"http://localhost:3425","model":"codex/gpt-6.3-astra"},{"slug":"spare","upstream":"http://localhost:3424","model":"gpt-6.3-astra"}]}"#,
+        )?;
+        let mut db = Connection::open_in_memory()?;
+        storage::init(&mut db, &cfg)?;
+        let mut entry = sample_entry(20., "", 35., "");
+        entry.provider = "other".into();
+        let ts = config::now();
+        let now = DateTime::parse_from_rfc3339(&ts)?.timestamp();
+        evaluate_entries(&mut db, &cfg, &[entry], &ts, now)?;
+        let snapshot = |coverage: i64| {
+            db.execute("INSERT INTO health_snapshots(ts,channel_slug,model,payload) VALUES(?,'spare','gpt-6.3-astra',?)",params![ts,json!({"score":96,"coverage":coverage}).to_string()])
+        };
+        snapshot(80)?;
+        assert_eq!(alternative(&db, &cfg, "main", now)?["channel"], "spare");
+        cfg.quota.providers = vec!["codex".into()];
+        assert!(alternative(&db, &cfg, "main", now)?.is_null());
+        cfg.quota.providers.clear();
+        cfg.quota
+            .channel_pools
+            .insert("spare".into(), "codex".into());
+        assert!(alternative(&db, &cfg, "main", now)?.is_null());
+        cfg.quota
+            .channel_pools
+            .insert("spare".into(), "other".into());
+        snapshot(10)?;
+        assert!(alternative(&db, &cfg, "main", now)?.is_null());
+        snapshot(95)?;
+        db.execute("DELETE FROM quota_current", [])?;
+        assert!(alternative(&db, &cfg, "main", now)?.is_null());
+        Ok(())
+    }
+    #[test]
     fn classify_window_matches_5h_and_7d_only() {
         assert_eq!(classify_window("5 hours"), Some(WindowKind::FiveHour));
         assert_eq!(
@@ -581,6 +837,47 @@ mod tests {
         assert_eq!(classify_window("15 hours"), None);
         assert_eq!(classify_window("27 days"), None);
         assert_eq!(classify_window("Agent hours"), None);
+    }
+    #[test]
+    fn classify_window_accepts_common_spellings() {
+        for (kind, names) in [
+            (Some(WindowKind::FiveHour), ["5-Hour", "5hour", "5 HOURS"]),
+            (Some(WindowKind::SevenDay), ["7-day", "7Day", "Week"]),
+            (None, ["15-hour", "27-day", "weekend"]),
+        ] {
+            for name in names {
+                assert_eq!(classify_window(name), kind, "{name}");
+            }
+        }
+    }
+    #[test]
+    fn jittered_resets_share_the_sample_throttle_and_forecast() -> Result<()> {
+        let cfg = config::parse_config(r#"{"quota":{"enabled":true}}"#)?;
+        let mut db = Connection::open_in_memory()?;
+        storage::init(&mut db, &cfg)?;
+        let week = "2026-12-28T00:00:00Z";
+        let start = DateTime::parse_from_rfc3339("2026-12-22T08:00:00Z")?.timestamp();
+        for (i, reset, rows) in [
+            (0, "2026-12-22T12:00:00Z", 1),
+            (10, "2026-12-22T12:00:01.5+00:00", 1),
+            (300, "2026-12-22T11:59:58Z", 2),
+            (600, "2026-12-22T12:00:02Z", 3),
+            (900, "2026-12-22T11:59:59Z", 4),
+        ] {
+            let used = 40. + i as f64 / 60.;
+            let row = sample_entry(used, reset, 0., week);
+            evaluate_entries(&mut db, &cfg, &[row], &config::now(), start + i)?;
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM quota_samples WHERE key LIKE '%::5h'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, rows, "{reset}");
+        }
+        let key = "codex::alice@example.com::5h";
+        let eta = forecast(&db, key, Some("2026-12-22T12:00:00Z"), start + 900)?;
+        assert_eq!(eta["samples"], 4);
+        Ok(())
     }
 
     #[test]
@@ -749,6 +1046,22 @@ mod tests {
     }
 
     #[test]
+    fn over_quota_usage_alerts_with_zero_remaining() -> Result<()> {
+        let cfg = config::parse_config(r#"{"quota":{"enabled":true}}"#)?;
+        let mut db = Connection::open_in_memory()?;
+        storage::init(&mut db, &cfg)?;
+        let row = sample_entry(100.4, "2026-12-22T12:00:00Z", 0., "2026-12-28T00:00:00Z");
+        assert_eq!(evaluate_entries(&mut db, &cfg, &[row], &config::now(), 100)?, 1);
+        let state = db.query_row(
+            "SELECT used_pct,remaining_pct FROM quota_states WHERE alerted=1",
+            [],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+        )?;
+        assert_eq!(state, (100.4, 0.));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_settings() -> Result<()> {
         let mut cfg = config::parse_config(r#"{"quota":{"enabled":true}}"#)?;
         for (threshold, recover) in [(90., 90.), (101., 85.), (90., -1.), (80., 85.)] {
@@ -842,11 +1155,12 @@ mod tests {
     #[test]
     fn response_errors_and_partial_accounts() -> Result<()> {
         assert!(parse_entries(br#"{"error":"offline","data":[]}"#).is_err());
-        assert!(parse_entries(br#"[{"bad":true}]"#).is_err());
+        assert_eq!(parse_entries(br#"[{"bad":true}]"#)?.1, 1);
         assert_eq!(
             parse_entries(
                 br#"[{"provider":"broken","windows":null},{"provider":"ok","windows":[]}]"#
             )?
+            .0
             .len(),
             1
         );
@@ -896,6 +1210,65 @@ mod tests {
         for expected in [0, 0, 1] {
             assert_eq!(poll(&mut db, 85., next)?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn muted_alert_only_rechecks_on_valid_sample() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let mut cfg =
+            config::parse_config(r#"{"quota":{"enabled":true},"admin":{"maskAccounts":true}}"#)?;
+        cfg.notifications.telegram.enabled = true;
+        storage::init(&mut db, &cfg)?;
+        let now = Utc::now().timestamp();
+        let reset = (Utc::now() + chrono::Duration::hours(5)).to_rfc3339();
+        let mut row = sample_entry(45., &reset, 0., &reset);
+        evaluate_entries(&mut db, &cfg, &[row.clone()], &config::now(), now)?;
+        let q = list(&db, &cfg)?;
+        assert!(!q.to_string().contains("alice"));
+        let id = q["items"][0]["id"].as_i64().unwrap();
+        silence(&db, id, 60)?;
+        row.windows[0].used = 92.;
+        evaluate_entries(&mut db, &cfg, &[row.clone()], &config::now(), now + 10)?;
+        evaluate_entries(&mut db, &cfg, &[], &config::now(), now + 3700)?;
+        let count = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM notification_outbox", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(count(&db)?, 0);
+        for t in [3800, 3900] {
+            evaluate_entries(&mut db, &cfg, &[row.clone()], &config::now(), now + t)?;
+        }
+        assert_eq!(count(&db)?, 1);
+        assert_eq!(notify::accept_pending(&db, now + 3900)?, 1);
+        row.windows[0].used = 70.;
+        for t in [4000, 4100, 4200] {
+            assert_eq!(count(&db)?, 1);
+            evaluate_entries(&mut db, &cfg, std::slice::from_ref(&row), &config::now(), now + t)?;
+        }
+        assert_eq!(count(&db)?, 2);
+        Ok(())
+    }
+    #[test]
+    fn forecast_requires_a_single_rising_cycle() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        storage::init(&mut db, &config::parse_config("{}")?)?;
+        let reset = "2026-12-22T12:00:00Z";
+        let now = DateTime::parse_from_rfc3339(reset)?.timestamp() - 3600;
+        for i in 0..4 {
+            db.execute(
+                "INSERT INTO quota_samples VALUES('a',?,?,?)",
+                params![now - 900 + i * 300, 80 + i * 4, reset],
+            )?;
+        }
+        assert_eq!(
+            forecast(&db, "a", Some(reset), now)?["exhaustAt"],
+            now + 600
+        );
+        assert!(forecast(&db, "a", Some("2026-12-23T12:00:00Z"), now)?.is_null());
+        db.execute("UPDATE quota_samples SET used=0 WHERE ts=?", [now])?;
+        assert!(forecast(&db, "a", Some(reset), now)?.is_null());
         Ok(())
     }
 }

@@ -33,6 +33,17 @@
   <button type="submit" class="primary">筛选</button>
   <button type="reset">重置</button>
 </form>
+<form id="history" hidden>
+<div class="controls">
+<label>渠道<input name="channel" placeholder="全部渠道"></label>
+<label>来源<select name="source"><option value="">全部来源</option><option value="front">主入口</option><option value="channel">渠道</option><option value="probe">探针</option><option value="quota">配额</option><option value="legacy">历史导入</option></select></label>
+<label>模型<input name="model" placeholder="部分匹配"></label>
+<label>规则<select name="rule"><option value="">全部规则</option></select></label>
+<label id="termination">终止原因<select name="reason"><option value="">全部原因</option></select></label>
+<label>状态<input name="status" placeholder="HTTP 状态码"></label>
+<label>起始时间<input name="from" type="datetime-local"></label><label>结束时间<input name="to" type="datetime-local"></label>
+<button class="primary">筛选</button><button type="reset">重置</button>
+</div></form>
 <div id="view"></div>
 <section id="recent-audits" hidden>
   <h2>最近请求</h2>
@@ -45,6 +56,7 @@
   </form>
   <div id="audit-results"></div>
 </section>
+<dialog id="detail"><div class="bar"><h2>审计详情</h2><button id="close-detail">关闭</button></div><dl></dl></dialog>
 </main>
 <template id="standalone-template">
 <section class="mode">

@@ -132,9 +132,61 @@ Control 页展示状态和操作日志。管理 API 提供 GET `/api/v3/breakers
 }
 ```
 
-Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。同一事件连续 3 次有效观测正常后恢复，规则再次触发时清零计数。仅向已成功收到该事件告警的目标发送恢复通知，按目标、渠道、模型和规则去重 30 分钟。事件恢复时取消所有待发和待重试的告警。若发送过程中事件已恢复，投递成功后会补发恢复通知。投递回执随事件保留，不受发件箱清理或配额名称变化影响。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试。确认事件可停止该事件的新增告警。Telegram 告警通知与 Web 管理面板默认使用中文展示。
+Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去重 30 分钟。同一事件连续 3 次有效观测正常后恢复，规则再次触发时清零计数。仅向已成功收到该事件告警的目标发送恢复通知，按目标、渠道、模型和规则去重 30 分钟。事件恢复时取消所有待发和待重试的告警。若发送过程中事件已恢复，投递成功后会补发恢复通知。投递回执随事件保留，不受发件箱清理或配额名称变化影响。服务从 SQLite 发件箱投递，失败后依次等待 30 秒、2 分钟、10 分钟，之后每小时重试，累计 8 次失败后停止。确认事件会停止新增告警并取消尚未领取的合并项。Telegram 告警通知与 Web 管理面板默认使用中文展示。
 
 回执和去重记录按 Telegram 聊天 ID 或 Webhook URL 的哈希值区分收件人。更改目标后，旧目标的待发消息不会转发给新目标。旧版数据库只记录通知方式，升级时按当时的配置绑定一次收件人。
+
+Telegram 和 Webhook 分别记录领取、重试、成功、取消和终态失败。发送期间进程退出仍可能造成重复投递。双层审计通过 `audit_links` 关联两侧证据，在响应 ID 非空、规范模型与规则相同、相隔不超过 5 秒且另一层存在有效投递记录时合并通知。入口缺少响应 ID 时，若最近 5 秒已有同模型下游记录，则抑制入口通知。
+
+## Telegram 私聊指令
+
+指令接收默认关闭，不影响原告警。仅在机器人由本服务独占时启用，要求 Telegram 端没有 webhook。沿用 `notify.telegram` 的 `enabled`、`chatId`、`botTokenEnv`、`apiBase`、`proxy` 和 `parseMode`。令牌放在服务环境，不写入配置。将下列 `commands` 片段合并到 `notify.telegram`，替换示例私聊 ID、渠道和别名后重启。数字 ID 需要同时匹配私聊和发送者。`allowedChatIds` 为空时使用现有 `chatId`，非空时替换默认范围，`allowedUserIds` 非空时还需匹配发送者。
+
+```json
+{
+  "commands": {
+    "enabled": true,
+    "registerMenu": true,
+    "allowedChatIds": [123456789],
+    "allowedUserIds": [123456789],
+    "allowProbes": true,
+    "allowPaid": true,
+    "allowedChannels": ["magpie-codex", "tokenshop-codex", "tokenshop-grok", "magpie-aws"],
+    "allowedProbes": ["fpd", "ladder", "pelican", "cache", "billing", "fidelity", "niah"],
+    "allowedTiers": ["quick", "standard"],
+    "aliases": {"mc":"magpie-codex", "tc":"tokenshop-codex", "tg":"tokenshop-grok", "ma":"magpie-aws"},
+    "cooldownSeconds": 60
+  }
+}
+```
+
+机器人菜单共 6 项：`/quota`、`/status`、`/verify`、`/probe`、`/runs`、`/help`。前五项可简写为 `/q`、`/s`、`/v`、`/p`、`/r`。关闭 `allowProbes` 时隐藏测试相关菜单和按钮。
+
+日常操作点按钮即可，下表文字指令仍全部可用：
+
+- `/start` 或 `/help` 打开操作面板，可查看或刷新配额、查看状态、快速核验、选择探针和查看最近任务。
+- `/quota` 下方可刷新，按 5h、7d 或全部筛选，并对前 3 个有效窗口申请静默 1 小时或解除静默。
+- `/verify` 列出可核验渠道。`/probe` 先选渠道，再选探针与档位。
+- 需要确认的操作附「✅ 一键确认」和「❌ 取消」，无需输入 6 位确认码。
+- 排队或运行中的任务附「⏹ 取消」按钮。
+- 渠道和探针选择按钮 5 分钟内有效，确认按钮 60 秒内有效，其余按钮 24 小时内有效。
+
+| 指令 | 用法与效果 |
+| --- | --- |
+| `/start`、`/help` | 操作面板与指令说明，支持 `/help@机器人用户名` |
+| `/quota`、`/quota 5h mc`、`/quota 7d` | 查询持久化窗口、年龄、重置时间及静默状态。使用窗口编号，隐藏账号与 PIN |
+| `/quota refresh` | 异步刷新并返回摘要，全局冷却 60 秒。刷新按正常规则触发或恢复告警 |
+| `/status` | 最近采集、过期窗口、丢弃计数、待发告警、本人任务与日预算 |
+| `/silence 1`、`/silence 1 30`、`/silence 1 0` | 窗口 #1 静默 60 分钟（默认）、30 分钟或解除，允许 0–1440 分钟，均需确认。以当前 `/quota` 编号为准 |
+| `/probe`、`/probe ma`、`/probe ma ladder`、`/probe mc cache standard` | 渠道、探针、可选档位，缺少渠道或探针时用按钮选择。档位默认 quick。免费 quick 直接入队，付费或 standard 返回预估和确认按钮 |
+| `/verify`、`/verify mc` | 不带渠道时用按钮选择，带渠道等同 `/probe mc fpd quick`。工具和协议支持时调用外部行为核验，汇总注明实际执行情况 |
+| `/confirm 123456` | 一键确认的文字方式，60 秒内确认最新操作，连续输错 3 次失效。窗口、路由或估算发生变化时须重新申请 |
+| `/runs`、`/runs 128` | 最近 5 条本人 Telegram 任务或单条摘要。入队与终态单独回执，正常探针异常告警也可能出现 |
+| `/cancel`、`/cancel 128` | 取消本人最近的活动任务或指定任务，只限本人 Telegram 任务。运行中取消仍会结算已消耗用量 |
+
+- `allowProbes`、`allowPaid` 分别控制测试和付费准入。禁用前者仍允许授权用户刷新与确认静默。禁止 deep、suite、front、自定义 URL 和模型。每人每分钟最多 10 条命令，同一人仅一个活动测试，同一渠道模型和探针默认冷却 60 秒。Telegram 最多两个活动任务，与 Web、CLI 和自动任务共用全局串行锁及 UTC 日预算（北京时间 08:00 重置），报价不占用额度。测试沿用现有证据、健康和告警逻辑，不改变 `autoPaid`、`autoDeep` 或熔断开关。
+- 机器人仅需出站访问。首次启用或更换 bot ID 时跳过历史积压更新，之后从 SQLite 偏移续接。请在 `/_audit/health` 或 `/api/v3/metrics` 确认 `telegramCommands.initialized`、`menuRegistered` 和近期 `lastPollAt` 后再发送命令。长轮询 25 秒，HTTP 总超时 40 秒。409 暂停并复核 webhook，重复冲突终止接收，排除其他消费者后重启。服务不会删除 webhook。菜单仅在授权私聊的已有命令不同才更新。
+- 预览仅在发送前的待发队列含确认码，发送成功后清空正文。任务终态由后台从 SQLite 补发，网络中断可能导致相同编号回执重复。通过 `/runs` 核对。关停时先取消或等待 TG 队列清空，再关闭 `commands.enabled`。如回滚到旧版，恢复原私聊菜单及配置并保留数据库和备份。
 
 ## 5h / 7d 配额监控告警
 
@@ -161,7 +213,7 @@ Low 只记录，Medium 合并 15 分钟，High 和 Critical 立即入队并去�
 
 ## 代理与数据
 
-支持 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini v1beta。Gemini 流使用 `?alt=sse`。WebSocket 升级返回 426。JSON 解析上限为 256 KiB，SSE 单行 64 KiB、单事件 128 KiB，达到限制后继续转发正文，记录 `parseCapped`。审计不保存提示词、生成正文、签名内容、工具参数内容或原始错误消息。
+支持 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini v1beta。Gemini 流使用 `?alt=sse`。WebSocket 升级返回 426。请求流只投影模型、流式开关和推理配置，最多扫描 16 MiB、64 层嵌套、单个标记 1024 字节，不保留完整请求。非流式响应 JSON 上限 256 KiB，SSE 单行 64 KiB、单事件 128 KiB，达到限制后继续转发正文，记录 `parseCapped`。审计不保存提示词、生成正文、签名内容、工具参数内容或原始错误消息。
 
 SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 的队列提交记录，写线程最多每批 64 条或等待 200 ms。队列满时计入 `audit_dropped_total`。默认保留 7 天，`maxDiskBytes` 默认为 512 MiB，按 SQLite 已用页清理旧数据。Golden、未解决事件和待投递消息保留。WAL 临时空间、可选 JSONL 和核验原始文件单独占用磁盘。
 
@@ -187,7 +239,18 @@ SQLite 主库为 `data/model-audit.sqlite3`，使用 WAL。代理向容量 512 �
 - 检测推理缺失、推理 token 比例与思考长度下降、签名缺失与格式异常、可见字节计费比例下降、缓存命中率下降、TPS 和 TTFT 漂移、SSE 节奏变化、响应头和 ID 前缀变化、错误结构变化以及失败率上升。速度和首字时延在对数空间使用中位数、MAD、EWMA 和 CUSUM。优先使用激活的 Golden。
 - 身份、推理、保真度、计费、缓存和性能权重分别为 30、20、15、15、10、10。同组信号仅取最大扣分，覆盖率低于 60% 时显示 INSUFFICIENT_DATA。确认身份不符时总分上限为 29。
 
-管理页面包含 Overview、Channels、Trends、Alerts、Baselines、Probes、Gallery 和 Control。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+管理页面包含总览、请求、渠道、趋势、告警、基线、探针、画廊和控制。管理 API 位于 `/api/v3/`，GET 支持 `health`、`channels`、`channels/{slug}`、`channels/{slug}/scores`、`metrics`、`audits`、`baselines`、`incidents`。POST 支持 `baselines/freeze`（JSON 包含 `bucket`）、`baselines/{id}/activate` 和 `incidents/{id}/ack`。主监听器保留 `/_audit/health`，配置管理令牌后关闭旧的 `/_audit/stats`。
+
+### 明细与运维
+
+- 请求详情中的 `requestBytes`、`requestMetadata`、`requestCapped` 与 `responseCapped` 分别描述请求大小、元数据解析状态及两侧限制。`parseCapped` 保留两侧的汇总。`protocolTerminal` 与 `transportEnd` 分开记录，完整 SSE 终态后的客户端断开仍可计入成功。窗口失败率含本次请求，区分 429、上游故障，排除其他输入类 4xx。基线 `progress` 给出各指标有效样本与预热进度。
+- `GET /api/v3/audits` 和 `incidents` 支持 `limit`（1–200）、`before`（上一页末条 ID）、`channel`、`source`、`model`、`rule`、`status` 和 RFC3339 的 `from`、`to`。请求另支持 `reason`。例如 `curl 'http://127.0.0.1:3428/api/v3/audits?source=channel&status=200&limit=25'`。在路径后加 `/{id}` 查看详情。
+- 默认保留回环无令牌访问。非回环管理端须设置管理员令牌，使用 TLS 反代。可将 `admin` 合并配置为 `{"bearerTokenEnv":"AUDIT_ADMIN","readOnlyBearerTokenEnv":"AUDIT_VIEWER","maskAccounts":true}`，分别设置两个不同的环境变量。也支持 `bearerToken` 和 `readOnlyBearerToken`。只读令牌仅能 GET，`GET /api/v3/access` 返回权限。敏感写操作每分钟全局最多 30 次。脱敏只影响展示，数据库和通知仍含账号信息。
+- `quota.channelPools` 按渠道名映射 Magpie provider，例如 `{"primary":"codex","reserve":"backup"}`。缺省时按模型前缀推断。轮询结果展示最后成功、坏行、无匹配、连续失败和数据年龄。离线或过期窗口不自动恢复。`POST /api/v3/quotas/{id}/silence` 接收 `{"minutes":60}`，最长 1440 分钟，0 取消。静默期间继续记录状态，期满后下一次有效采样复核。
+- 配额按窗口约每 5 分钟取样，保留 24 小时。按同一重置周期最近两小时至少 4 点、跨度至少 15 分钟估算耗尽时间。仅在同模型、不同池、候选配额新鲜且低于 75%、最近 15 分钟健康分至少 90、覆盖率至少 60 时建议切换。预测和建议均仅展示，不触发自动切换、扣分或熔断。
+- 计划探针与 lmfpd 共用串行锁和每日预算，按渠道、规范模型和探针记录冷却。人工调用仍受预算约束。直连 lmfpd 按保守上限记账，内嵌探针避免重复扣费。`autoPaid` 和 `autoDeep` 默认关闭。
+- `/_audit/health` 和 `/api/v3/metrics` 的 `writer` 提供队列、丢弃原因、耗时、截断统计和 WAL 大小。`model-audit doctor` 检查表、索引、数据库完整性、体积和配额。工作目录下运行 `model-audit backup backups/snapshot.sqlite3`，先创建目标目录。命令用 SQLite 在线备份并校验，拒绝覆盖。恢复演练应在独立目录用快照副本检查，避免覆盖运行中的库。
+- CI 检查格式、测试、Clippy、JS 和发布脚本，生成静态 musl 二进制与 SHA256。当前回环无令牌的 us-vps 专用发布流程为先确认 `/opt/model-audit/bin/model-audit.next` 不存在，再上传产物到该路径，在目标机运行 `bash deploy/release.sh "$SHA256"`。脚本在 `/opt/model-audit/backups/` 保存数据库和旧程序，原子替换并重启，健康检查失败时回滚程序，保留数据库。
 
 - `GET /api/v3/incidents` 支持 `state=open|resolved|all`、`severity=critical|high|medium|low`、`channel`、`rule`、`model`、`exclude_model`、`sort=priority|recent` 和 `limit`（默认 200，最多 500）。默认优先展示未恢复事件，再按级别和最近更新时间降序排列。`resolved` 对应返回值 `recovered`。
 - `GET /api/v3/audits` 支持 `channel`、`model`、`layer=all|channel|front` 和 `dedup=true|false`。模型按子串匹配。API 默认不合并，总览默认合并。跨层查询按非空 `responseId` 配对，保留下游记录并附加 `layers` 和 `pairedLayer`，最多返回 100 条。

@@ -1,3 +1,4 @@
+mod projection;
 mod telemetry;
 use crate::{
     config, detector, notify,
@@ -8,7 +9,7 @@ use crate::{
 use anyhow::Result;
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -17,21 +18,35 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use telemetry::{Metadata, Sse};
-use tokio::{net::TcpListener, task::spawn_blocking};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::spawn_blocking,
+    time::timeout,
+};
+
+// Slow reasoning models answer non-streaming requests only once they finish.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_IN_FLIGHT: usize = 512;
 
 struct Proxy {
     started: Instant,
     cfg: Arc<ServerConfig>,
     client: reqwest::Client,
     writer: Writer,
+    in_flight: Arc<Semaphore>,
 }
 impl Proxy {
     fn info(&self) -> Value {
-        json!({"ok":true,"pid":std::process::id(),"uptimeSec":self.started.elapsed().as_secs(),"counters":*self.writer.counts.lock().unwrap(),"audit_dropped_total":self.writer.dropped.load(Ordering::Relaxed)})
+        json!({"telegramCommands":crate::telegram::health(),"ok":true,"pid":std::process::id(),"uptimeSec":self.started.elapsed().as_secs(),"counters":*self.writer.counts.lock().unwrap(),"audit_dropped_total":self.writer.dropped.total(),"writer":self.writer.dropped.report()})
     }
     async fn stats(&self) -> Result<Value> {
         self.writer.flush().await?;
@@ -40,19 +55,23 @@ impl Proxy {
             let db = storage::open()?;
             info["recentAlerts"] = json!(storage::values(&db,
                 "SELECT payload FROM evidence WHERE source='front' ORDER BY id DESC LIMIT 10", [])?);
-            let mut models = json!({});
-            let sql = "SELECT json_object(
-                'key',json_extract(payload,'$.provider')||'::'||lower(json_extract(payload,'$.requestedModel')),
-                'sampleCount',sum(completed AND json_array_length(payload,'$.alerts')=0))
-                FROM audits WHERE source='front' AND model!=''
-                GROUP BY json_extract(payload,'$.provider'),json_extract(payload,'$.requestedModel') LIMIT 500";
-            for row in storage::values(&db, sql, [])? {
-                models[row["key"].as_str().unwrap()] = row.clone();
-            }
-            info["baselines"]=json!({"models":models});
+            info["baselines"] = json!({"models":sample_counts(&db)?});
             Ok(info)
         }).await?
     }
+}
+// The model column is canonical, so keys come from the name the client sent.
+fn sample_counts(db: &rusqlite::Connection) -> Result<Value> {
+    let sql = "SELECT json_object('key',name,'sampleCount',sum(clean)) FROM (
+        SELECT json_extract(payload,'$.provider')||'::'||lower(json_extract(payload,'$.requestedModel')) AS name,
+            completed AND json_array_length(payload,'$.alerts')=0 AS clean
+        FROM audits WHERE source='front' AND model IS NOT NULL AND model!='')
+        WHERE name IS NOT NULL GROUP BY name LIMIT 500";
+    let mut models = json!({});
+    for row in storage::values(db, sql, [])? {
+        models[row["key"].as_str().unwrap()] = row.clone();
+    }
+    Ok(models)
 }
 fn safe_headers(headers: &HeaderMap) -> (BTreeMap<String, String>, String) {
     let mut safe = BTreeMap::new();
@@ -141,6 +160,27 @@ fn strip_hop(headers: &mut HeaderMap) {
     }
 }
 
+// Decode the separators and dots that an upstream or Url::set_path would normalize.
+fn unsafe_path(path: &str) -> bool {
+    let path = path
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/");
+    path.contains('\\')
+        || path.contains("%5c")
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+}
+
+fn forward_headers(headers: &mut HeaderMap, protocol: Protocol) {
+    strip_hop(headers);
+    if protocol != Protocol::Other {
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("identity"),
+        );
+    }
+}
+
 const JSON_CAP: usize = 256 * 1024;
 #[derive(Default)]
 struct Buffer {
@@ -154,7 +194,7 @@ impl Buffer {
         }
         if self.body.len() + bytes.len() > JSON_CAP {
             self.capped = true;
-            self.body.clear();
+            self.body = Vec::new();
         } else {
             self.body.extend_from_slice(bytes);
         }
@@ -164,25 +204,51 @@ impl Buffer {
 struct Inspection {
     proxy: Arc<Proxy>,
     record: Audit,
+    // Taken once the request metadata has been applied to the record.
+    metadata: Option<Arc<Mutex<projection::Projection>>>,
+    provider: Option<Provider>,
     started: Instant,
     sse: Sse,
     is_sse: bool,
+    encoded: bool,
 }
-struct Pending(Option<Inspection>);
-impl Pending {
-    fn finish(&mut self, reason: &str) {
-        let mut a = self.0.take().unwrap();
-        let r = &mut a.record;
-        a.sse.finish(r, a.started.elapsed());
-        let reason = if reason != "eof" {
+impl Inspection {
+    fn identify(&mut self) {
+        let Some(metadata) = self.metadata.take() else {
+            return;
+        };
+        let r = &mut self.record;
+        metadata.lock().unwrap().apply(r);
+        r.provider = self
+            .provider
+            .unwrap_or_else(|| detector::classify(r.requested_model.as_deref(), r.protocol));
+        self.proxy
+            .writer
+            .counts
+            .lock()
+            .unwrap()
+            .get_mut(&r.provider)
+            .unwrap()
+            .requests += 1;
+    }
+}
+fn finish_status(r: &mut Audit, reason: &str, is_sse: bool, terminal: bool) {
+    r.transport_end = reason.into();
+    r.protocol_terminal = if is_sse {
+        terminal
+    } else {
+        reason == "eof" && !r.response_capped
+    };
+    let reason =
+        if reason != "eof" && !(reason == "client_disconnect" && is_sse && r.protocol_terminal) {
             reason
         } else if !(200..300).contains(&r.status) {
             "http_error"
         } else if r.error_schema.is_some() {
             "upstream_error"
-        } else if r.parse_capped {
+        } else if r.response_capped {
             "parse_cap"
-        } else if a.is_sse && !a.sse.terminal
+        } else if is_sse && !terminal
             || matches!(
                 r.stop_reason.as_deref(),
                 Some("failed" | "incomplete" | "cancelled")
@@ -192,26 +258,45 @@ impl Pending {
         } else {
             "completed"
         };
-        r.completed = reason == "completed";
-        r.termination_reason = reason.into();
-        if matches!(
+    r.completed = reason == "completed";
+    r.termination_reason = reason.into();
+    if matches!(
+        reason,
+        "http_error" | "stream_error" | "upstream_error" | "upstream_timeout" | "incomplete"
+    ) && r.error_schema.is_none()
+    {
+        r.error_schema = Some(reason.into());
+    }
+}
+fn settle(r: &mut Audit, sse: &mut Sse, elapsed: Duration, reason: &str, is_sse: bool) {
+    sse.finish(r, elapsed);
+    // finish_status also labels truncated streams with an error schema.
+    let upstream_error = r.error_schema.is_some() || !(200..300).contains(&r.status);
+    finish_status(r, reason, is_sse, sse.terminal);
+    r.signature_complete = r.completed && r.signature_kind.is_some();
+    if let Some(valid) = &mut r.signature_format_valid {
+        *valid &= r.signature_length >= 4 && r.signature_length % 4 != 1;
+    }
+    if upstream_error {
+        // Do not retain arbitrary error body fields masquerading as model metadata.
+        r.returned_model = None;
+        r.response_id = None;
+        r.stop_reason = None;
+    }
+}
+struct Pending(Option<Inspection>);
+impl Pending {
+    fn finish(&mut self, reason: &str) {
+        let mut a = self.0.take().unwrap();
+        a.identify();
+        settle(
+            &mut a.record,
+            &mut a.sse,
+            a.started.elapsed(),
             reason,
-            "http_error" | "stream_error" | "upstream_error" | "incomplete"
-        ) && r.error_schema.is_none()
-        {
-            r.error_schema = Some(reason.into());
-        }
-        r.signature_complete = r.completed && r.signature_kind.is_some();
-        if let Some(valid) = &mut r.signature_format_valid {
-            *valid &= r.signature_length >= 4 && r.signature_length % 4 != 1;
-        }
-        if r.error_schema.is_some() {
-            // Do not retain arbitrary error body fields masquerading as model metadata.
-            r.returned_model = None;
-            r.response_id = None;
-            r.stop_reason = None;
-        }
-        r.ts = config::now();
+            a.is_sse,
+        );
+        a.record.ts = config::now();
         a.proxy.writer.submit(a.record);
     }
 }
@@ -223,34 +308,111 @@ impl Drop for Pending {
     }
 }
 
-fn audited_body(upstream: reqwest::Response, audit: Inspection) -> Body {
-    let mut pending = Pending(Some(audit));
+fn attach_body(
+    request: reqwest::RequestBuilder,
+    headers: &mut HeaderMap,
+    body: Body,
+    protocol: Protocol,
+    metadata: Arc<Mutex<projection::Projection>>,
+    aborted: Arc<AtomicBool>,
+) -> reqwest::RequestBuilder {
+    if body.is_end_stream() {
+        return request;
+    }
+    if !headers.contains_key(header::CONTENT_LENGTH) {
+        // hyper drops a GET body of unknown length unless the framing is explicit.
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            header::HeaderValue::from_static("chunked"),
+        );
+    }
+    request.body(reqwest::Body::wrap_stream(body.into_data_stream().inspect(
+        move |item| match item {
+            Ok(bytes) if protocol != Protocol::Other => metadata.lock().unwrap().push(bytes),
+            Ok(_) => {}
+            Err(_) => aborted.store(true, Ordering::Relaxed),
+        },
+    )))
+}
+
+async fn send(
+    request: reqwest::RequestBuilder,
+    limit: Duration,
+    aborted: &AtomicBool,
+) -> Result<reqwest::Response, (StatusCode, &'static str)> {
+    let error = match timeout(limit, request.send()).await {
+        Ok(Ok(response)) => return Ok(response),
+        Ok(Err(e)) => Some(e),
+        Err(_) => None,
+    };
+    let failure = if aborted.load(Ordering::Relaxed) {
+        (StatusCode::BAD_REQUEST, "client_disconnect")
+    } else if error.as_ref().is_none_or(reqwest::Error::is_timeout) {
+        (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout")
+    } else {
+        (StatusCode::BAD_GATEWAY, "connection_failure")
+    };
+    if let Some(e) = error {
+        eprintln!("{}: {:#}", failure.1, anyhow::Error::from(e.without_url()));
+    }
+    Err(failure)
+}
+
+fn plain_body(upstream: reqwest::Response, idle: Duration, permit: OwnedSemaphorePermit) -> Body {
     Body::from_stream(async_stream::stream! {
+        let _permit = permit;
+        let mut chunks = upstream.bytes_stream();
+        while let Ok(Some(chunk)) = timeout(idle, chunks.next()).await {
+            yield chunk;
+        }
+    })
+}
+
+fn audited_body(
+    upstream: reqwest::Response,
+    idle: Duration,
+    permit: OwnedSemaphorePermit,
+    mut pending: Pending,
+) -> Body {
+    Body::from_stream(async_stream::stream! {
+        let _permit = permit;
         let mut chunks = upstream.bytes_stream();
         let mut json = Buffer::default();
-        while let Some(chunk) = chunks.next().await {
-            let bytes = match chunk {
-                Ok(b) => b,
-                Err(e) => {
+        loop {
+            let bytes = match timeout(idle, chunks.next()).await {
+                Ok(Some(Ok(b))) => b,
+                Ok(Some(Err(e))) => {
                     pending.finish("stream_error");
                     yield Err(e);
+                    return;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    pending.finish("upstream_timeout");
                     return;
                 }
             };
             let a = pending.0.as_mut().unwrap();
             let ms = a.started.elapsed().as_secs_f64() * 1000.;
-            if a.is_sse {
+            if a.is_sse && !a.encoded {
                 a.sse.feed(&mut a.record, &bytes, ms);
             } else {
                 if !bytes.is_empty() {
                     a.record.ttft_any_ms.get_or_insert(ms.round() as u64);
                 }
-                json.push(&bytes);
+                if !a.encoded {
+                    json.push(&bytes);
+                }
             }
             yield Ok(bytes);
         }
         let a = pending.0.as_mut().unwrap();
+        if a.encoded {
+            pending.finish("encoded_unparsed");
+            return;
+        }
         if !a.is_sse {
+            a.record.response_capped=json.capped;
             a.record.parse_capped |= json.capped;
             if let Ok(body) = serde_json::from_slice::<Value>(&json.body) {
                 telemetry::json_body(&mut a.record, &body);
@@ -269,9 +431,12 @@ fn audited_body(upstream: reqwest::Response, audit: Inspection) -> Body {
 async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path();
+    if unsafe_path(path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if !downstream && path == "/_audit/health" {
         let mut info = proxy.info();
-        info["upstream"] = json!(config::public_upstream(&proxy.cfg));
+        info["upstream"] = json!(config::public_upstream(&proxy.cfg.upstream));
         return Json(info).into_response();
     }
     if !downstream && path == "/_audit/stats" {
@@ -312,9 +477,13 @@ async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Requ
         )
             .into_response();
     }
+    let Ok(permit) = proxy.in_flight.clone().try_acquire_owned() else {
+        let error = json!({"error":{"type":"proxy_overloaded","message":"too many requests in flight"}});
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
     let started = Instant::now();
     let protocol = telemetry::protocol(path);
-    let mut record = Audit {
+    let record = Audit {
         method: parts.method.to_string(),
         path: config::redact(path, ""),
         protocol,
@@ -325,6 +494,12 @@ async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Requ
             AuditSource::Front
         },
         ..Default::default()
+    };
+    let provider = match channel.and_then(|c| c.provider.as_deref()) {
+        Some("cc-aws" | "anthropic" | "claude") => Some(Provider::CcAws),
+        Some("codex-relay" | "openai" | "codex") => Some(Provider::CodexRelay),
+        Some("grok-relay" | "grok") => Some(Provider::GrokRelay),
+        _ => None,
     };
     let base = channel.map_or(&proxy.cfg.upstream, |c| &c.upstream);
     let mut target = reqwest::Url::parse(base).unwrap();
@@ -340,71 +515,66 @@ async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Requ
             .map_or_else(|| q.to_owned(), |old| format!("{old}&{q}"));
         target.set_query(Some(&query));
     }
-    strip_hop(&mut parts.headers);
-    let mut builder = proxy.client.request(parts.method.clone(), target);
-    let metadata = Arc::new(Mutex::new(Buffer::default()));
-    if !matches!(parts.method, Method::GET | Method::HEAD) {
-        let capture = metadata.clone();
-        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream().inspect(
-            move |item| {
-                if protocol != Protocol::Other
-                    && let Ok(bytes) = item
-                {
-                    capture.lock().unwrap().push(bytes);
-                }
-            },
-        )));
-    } else {
-        parts.headers.remove(header::CONTENT_LENGTH);
-    }
-    let result = builder.headers(parts.headers).send().await;
-    record.headers_ms = started.elapsed().as_millis() as u64;
-    {
-        let buf = metadata.lock().unwrap();
-        record.parse_capped = buf.capped;
-        serde_json::from_slice::<Metadata>(&buf.body)
-            .unwrap_or_default()
-            .apply(&mut record);
-    }
-    record.provider = match channel.and_then(|c| c.provider.as_deref()) {
-        Some("cc-aws" | "anthropic" | "claude") => Provider::CcAws,
-        Some("codex-relay" | "openai" | "codex") => Provider::CodexRelay,
-        Some("grok-relay" | "grok") => Provider::GrokRelay,
-        _ => detector::classify(record.requested_model.as_deref(), protocol),
-    };
-    proxy
-        .writer
-        .counts
-        .lock()
-        .unwrap()
-        .get_mut(&record.provider)
-        .unwrap()
-        .requests += 1;
+    forward_headers(&mut parts.headers, protocol);
+    let metadata = Arc::new(Mutex::new(projection::Projection::default()));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let request = attach_body(
+        proxy.client.request(parts.method.clone(), target),
+        &mut parts.headers,
+        body,
+        protocol,
+        metadata.clone(),
+        aborted.clone(),
+    );
+    let mut pending = Pending(Some(Inspection {
+        proxy,
+        record,
+        metadata: Some(metadata),
+        provider,
+        started,
+        sse: Sse::default(),
+        is_sse: false,
+        encoded: false,
+    }));
+    let result = send(request.headers(parts.headers), HEADER_TIMEOUT, &aborted).await;
+    let a = pending.0.as_mut().unwrap();
+    a.record.headers_ms = started.elapsed().as_millis() as u64;
+    a.identify();
     let upstream = match result {
         Ok(resp) => resp,
-        Err(_) => {
-            record.status = 502;
-            record.ts = config::now();
-            record.total_ms = record.headers_ms;
-            record.termination_reason = "connection_failure".into();
-            record.error_schema = Some("connection_failure".into());
-            proxy.writer.submit(record);
-            let error =
-                json!({"error":{"type":"proxy_upstream_error","message":"upstream unreachable"}});
-            return (StatusCode::BAD_GATEWAY, Json(error)).into_response();
+        Err((status, reason)) => {
+            let message = match reason {
+                "client_disconnect" => "request body aborted",
+                "upstream_timeout" => "upstream timed out",
+                _ => "upstream unreachable",
+            };
+            if reason != "client_disconnect" {
+                a.record.status = status.as_u16();
+                a.record.error_schema = Some(reason.into());
+            }
+            pending.finish(reason);
+            let error = json!({"error":{"type":"proxy_upstream_error","message":message}});
+            return (status, Json(error)).into_response();
         }
     };
     let status = upstream.status();
     let mut headers = upstream.headers().clone();
     strip_hop(&mut headers);
-    headers.remove(header::CONTENT_LENGTH);
-    record.status = status.as_u16();
-    (record.response_headers, record.headers_fingerprint) = safe_headers(&headers);
+    if parts.method != Method::HEAD && status != StatusCode::NOT_MODIFIED {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    a.record.status = status.as_u16();
+    (a.record.response_headers, a.record.headers_fingerprint) = safe_headers(&headers);
     let body = if parts.method == Method::HEAD
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
     {
+        let Inspection {
+            proxy, mut record, ..
+        } = pending.0.take().unwrap();
         record.ts = config::now();
         record.completed = status.is_success();
+        record.transport_end = "eof".into();
+        record.protocol_terminal = true;
         record.total_ms = record.headers_ms;
         record.termination_reason = if record.completed {
             "no_content"
@@ -416,25 +586,26 @@ async fn handle(State((proxy, downstream)): State<(Arc<Proxy>, bool)>, req: Requ
             record.error_schema = Some("http_error".into());
         }
         proxy.writer.submit(record);
-        Body::empty()
+        // axum and hyper replace or drop Content-Length when the body length is known to be zero.
+        plain_body(upstream, BODY_IDLE_TIMEOUT, permit)
     } else if protocol == Protocol::Other && status.is_success() {
-        Body::from_stream(upstream.bytes_stream())
+        pending.0 = None;
+        plain_body(upstream, BODY_IDLE_TIMEOUT, permit)
     } else {
-        let is_sse = record
+        a.is_sse = a
+            .record
             .response_headers
             .get("content-type")
             .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
-        record.stream |= is_sse;
-        audited_body(
-            upstream,
-            Inspection {
-                proxy,
-                record,
-                started,
-                sse: Sse::default(),
-                is_sse,
-            },
-        )
+        a.record.stream |= a.is_sse;
+        a.encoded = protocol != Protocol::Other
+            && headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+        if a.encoded && !status.is_success() {
+            a.record.error_schema = Some("http_error".into());
+        }
+        audited_body(upstream, BODY_IDLE_TIMEOUT, permit, pending)
     };
     (status, headers, body).into_response()
 }
@@ -461,8 +632,10 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-            if let Err(e) = spawn_blocking(move || prune(days, budget)).await.unwrap() {
-                eprintln!("prune: {e:#}");
+            match spawn_blocking(move || prune(days, budget)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("prune: {e:#}"),
+                Err(e) => eprintln!("prune task: {e}"),
             }
         }
     });
@@ -472,10 +645,14 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
         started: Instant::now(),
         cfg: cfg.clone(),
         writer: writer.clone(),
+        in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
             .connect_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(32)
             .build()?,
     });
     let main = TcpListener::bind((cfg.listen_host.as_str(), cfg.listen_port)).await?;
@@ -508,6 +685,7 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
     notify::start(cfg.notifications.clone());
     crate::scheduler::start(cfg.clone())?;
     let (stop, signal) = tokio::sync::watch::channel(false);
+    let bot = crate::telegram::start(cfg.clone(), writer.dropped.clone(), signal.clone());
     let mut tasks = tokio::task::JoinSet::new();
     for (listener, app) in listeners {
         let mut signal = signal.clone();
@@ -523,13 +701,38 @@ pub async fn serve(cfg: ServerConfig) -> Result<()> {
         "[model-audit] listening http://{addr} (pid={})",
         std::process::id()
     );
-    tokio::select! {_=shutdown()=>{},res=tasks.join_next()=>{res.unwrap()??;}}
-    stop.send(true)?;
-    while let Some(task) = tasks.join_next().await {
-        task??;
+    let flatten =
+        |task: Result<std::io::Result<()>, tokio::task::JoinError>| -> Result<()> { Ok(task??) };
+    let mut outcome = tokio::select! {
+        _ = shutdown() => Ok(()),
+        Some(task) = tasks.join_next() => flatten(task),
+    };
+    stop.send_replace(true);
+    let drain = async {
+        while let Some(task) = tasks.join_next().await {
+            let result = flatten(task);
+            if outcome.is_ok() {
+                outcome = result;
+            }
+        }
+    };
+    if timeout(Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        eprintln!("shutdown: connections still open after 10s, aborting");
+        tasks.shutdown().await;
     }
-    writer.stop()?;
-    worker.join().expect("audit writer panicked")
+    if let Some(mut handle) = bot
+        && timeout(std::time::Duration::from_secs(3), &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
+    }
+    let stopped = writer.stop();
+    let written = worker.join().expect("audit writer panicked");
+    outcome.and(written).and(stopped)
 }
 #[cfg(test)]
 mod tests;

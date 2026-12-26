@@ -1,3 +1,4 @@
+mod history;
 use crate::{
     control::breaker,
     probes::{ProbeRunner, Request},
@@ -15,17 +16,16 @@ use axum::{
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 struct Admin {
     cfg: Arc<ServerConfig>,
     token: Option<String>,
-    dropped: Arc<AtomicU64>,
+    reader: Option<String>,
+    writes: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+    dropped: Arc<storage::WriterStats>,
 }
-pub fn router(cfg: Arc<ServerConfig>, dropped: Arc<AtomicU64>) -> Result<Router> {
+pub fn router(cfg: Arc<ServerConfig>, dropped: Arc<storage::WriterStats>) -> Result<Router> {
     let token = match &cfg.admin.bearer_token_env {
         Some(name) => Some(std::env::var(name).context("missing admin bearer token")?),
         None => cfg.admin.bearer_token.clone(),
@@ -34,11 +34,40 @@ pub fn router(cfg: Arc<ServerConfig>, dropped: Arc<AtomicU64>) -> Result<Router>
         token.as_ref().is_none_or(|t| !t.trim().is_empty()),
         "empty admin token"
     );
-    Ok(Router::new().fallback(handle).with_state(Arc::new(Admin {
-        cfg,
-        token,
-        dropped,
-    })))
+    let reader = match &cfg.admin.read_only_bearer_token_env {
+        Some(name) => Some(std::env::var(name).context("未设置只读令牌环境变量")?),
+        None => cfg.admin.read_only_bearer_token.clone(),
+    };
+    ensure!(
+        reader
+            .as_ref()
+            .is_none_or(|v| !v.trim().is_empty() && token.is_some() && Some(v) != token.as_ref()),
+        "只读令牌需要独立的管理员令牌"
+    );
+    Ok(Router::new()
+        .fallback(handle)
+        .layer(axum::middleware::map_response(secure))
+        .with_state(Arc::new(Admin {
+            reader,
+            writes: Default::default(),
+            cfg,
+            token,
+            dropped,
+        })))
+}
+
+async fn secure(mut response: Response) -> Response {
+    let h = response.headers_mut();
+    h.entry(header::CONTENT_SECURITY_POLICY).or_insert(header::HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    for (key, value) in [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "no-store"),
+    ] {
+        h.insert(key, header::HeaderValue::from_static(value));
+    }
+    response
 }
 
 async fn handle(
@@ -80,12 +109,32 @@ async fn handle(
             _ => {}
         }
     }
-    if let Some(token) = &admin.token
-        && !headers
+    let matches = |token: &String| {
+        headers
             .get(header::AUTHORIZATION)
             .is_some_and(|v| v.as_bytes() == format!("Bearer {token}").as_bytes())
-    {
+    };
+    let read_only = admin.reader.as_ref().is_some_and(matches);
+    if !read_only && admin.token.as_ref().is_some_and(|v| !matches(v)) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if method != Method::GET {
+        if read_only {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if uri.path() != "/api/v3/probes/estimate" {
+            let mut writes = admin.writes.lock().unwrap();
+            while writes.front().is_some_and(|t| t.elapsed().as_secs() >= 60) {
+                writes.pop_front();
+            }
+            if writes.len() >= 30 {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            writes.push_back(std::time::Instant::now());
+        }
+    }
+    if method == Method::GET && uri.path() == "/api/v3/access" {
+        return Json(json!({"readOnly":read_only})).into_response();
     }
     if method == Method::GET
         && let Some(id) = uri
@@ -96,7 +145,7 @@ async fn handle(
     {
         return match tokio::task::spawn_blocking(move || preview(id))
             .await
-            .unwrap()
+            .unwrap_or_else(|e| Err(e.into()))
         {
             Ok(Some(bytes)) => (
                 [
@@ -120,14 +169,14 @@ async fn handle(
     }
     let result = tokio::task::spawn_blocking(move || api(&admin, &method, &uri, &body))
         .await
-        .unwrap();
+        .unwrap_or_else(|e| Err(e.into()));
     match result {
         Ok(Some(value)) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             eprintln!("admin API: {e:#}");
             (
-                StatusCode::BAD_REQUEST,
+                failure_status(&e),
                 Json(json!({"error":"管理接口请求失败"})),
             )
                 .into_response()
@@ -135,18 +184,47 @@ async fn handle(
     }
 }
 
+// Validation and lookup errors stay 400. Only recognizable internal faults are 5xx.
+fn failure_status(e: &anyhow::Error) -> StatusCode {
+    use rusqlite::{Error, ErrorCode};
+    if e.is::<tokio::task::JoinError>() {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    match e.downcast_ref::<Error>() {
+        None | Some(Error::QueryReturnedNoRows) => StatusCode::BAD_REQUEST,
+        Some(e) => match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        },
+    }
+}
+
 fn channel(db: &Connection, cfg: &ServerConfig, slug: &str) -> Result<Option<Value>> {
     let mut c = if slug == "front" {
-        json!({"slug":"front","upstream":crate::config::public_upstream(cfg)})
+        json!({"slug":"front","upstream":crate::config::public_upstream(&cfg.upstream)})
     } else if let Some(c) = cfg.channels.iter().find(|c| c.slug == slug) {
-        json!(c)
+        json!({
+            "slug":c.slug,
+            "upstream":crate::config::public_upstream(&c.upstream),
+            "provider":c.provider,
+            "protocol":c.protocol,
+            "model":c.model,
+            "minCacheTokens":c.min_cache_tokens,
+            "inputPerMillion":c.input_per_million,
+            "outputPerMillion":c.output_per_million,
+            "newApiChannelId":c.new_api_channel_id,
+            "free":c.free,
+            "allowedAliases":c.allowed_aliases
+        })
     } else {
         return Ok(None);
     };
     let key = (slug != "front").then_some(slug);
     c["latest"] = storage::values(
         db,
-        "SELECT payload FROM health_snapshots WHERE channel_slug IS ? ORDER BY id DESC LIMIT 1",
+        "SELECT payload FROM health_snapshots WHERE channel_slug IS ? AND model<>'' ORDER BY id DESC LIMIT 1",
         [key],
     )?
     .pop()
@@ -165,15 +243,17 @@ pub fn channels(db: &Connection, cfg: &ServerConfig) -> Result<Value> {
     }
     Ok(Value::Array(list))
 }
-pub fn metrics(db: &Connection, dropped: Option<u64>) -> Result<Value> {
+pub fn metrics(db: &Connection, dropped: Option<&storage::WriterStats>) -> Result<Value> {
     let sql = "SELECT json_object(
          'audits',(SELECT count(*) FROM audits),
          'openIncidents',(SELECT count(*) FROM incidents WHERE state='open'),
          'openCriticalHigh',(SELECT count(*) FROM incidents WHERE state='open' AND severity IN ('critical','high')),
-         'pending',(SELECT count(*) FROM notification_outbox WHERE sent_at IS NULL),
+         'pending',(SELECT count(*) FROM notification_outbox WHERE sent_at IS NULL AND delivery_state NOT IN ('failed','cancelled')),
          'failures',(SELECT count(*) FROM audits WHERE error_schema IS NOT NULL))";
     let mut data = storage::values(db, sql, [])?.pop().unwrap();
-    data["audit_dropped_total"] = json!(dropped);
+    data["audit_dropped_total"] = json!(dropped.map(storage::WriterStats::total));
+    data["telegramCommands"] = crate::telegram::health();
+    data["writer"] = json!(dropped.map(storage::WriterStats::report));
     Ok(data)
 }
 #[derive(Default)]
@@ -195,134 +275,8 @@ impl Filters {
     }
 }
 
-pub fn incidents(db: &Connection) -> Result<Value> {
-    filtered_incidents(db, &Filters::default())
-}
-
-fn filtered_incidents(db: &Connection, q: &Filters) -> Result<Value> {
-    let state = match q.get("state").unwrap_or("all") {
-        "open" => Some("open"),
-        "resolved" => Some("recovered"),
-        "all" => None,
-        _ => anyhow::bail!("invalid incident state"),
-    };
-    let severity = q.get("severity");
-    ensure!(
-        matches!(
-            severity,
-            None | Some("critical" | "high" | "medium" | "low")
-        ),
-        "invalid severity"
-    );
-    let priority = match q.get("sort").unwrap_or("priority") {
-        "priority" => true,
-        "recent" => false,
-        _ => anyhow::bail!("invalid incident sort"),
-    };
-    let limit = q.get("limit").unwrap_or("200").parse::<usize>()?.min(500);
-    ensure!(limit > 0, "limit must be positive");
-    Ok(Value::Array(storage::values(
-        db,
-        "SELECT json_object('id',id,'channelSlug',channel_slug,'model',model,'type',rule_id,
-           'state',state,'severity',severity,'ts',updated_at,'occurrences',occurrences,
-           'acked',acked,'message',message,'cleanStreak',clean_streak)
-         FROM incidents
-         WHERE (?1 IS NULL OR state=?1) AND (?2 IS NULL OR severity=?2)
-           AND (?3 IS NULL OR coalesce(channel_slug,'front')=?3)
-           AND (?4 IS NULL OR instr(lower(model),lower(?4))>0)
-           AND (?5 IS NULL OR instr(lower(model),lower(?5))=0)
-           AND (?6 IS NULL OR rule_id=?6)
-         ORDER BY CASE WHEN ?7 THEN state='open' END DESC,
-           CASE WHEN ?7 THEN CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3
-               WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END END DESC,
-           updated_at DESC,id DESC LIMIT ?8",
-        params![
-            state,
-            severity,
-            q.get("channel"),
-            q.get("model"),
-            q.get("exclude_model"),
-            q.get("rule"),
-            priority,
-            limit
-        ],
-    )?))
-}
-
-fn audits(db: &Connection, q: &Filters) -> Result<Value> {
-    let layer = match q.get("layer").unwrap_or("all") {
-        "all" => None,
-        "front" | "channel" => q.get("layer"),
-        _ => anyhow::bail!("invalid audit layer"),
-    };
-    let channel = q.get("channel");
-    let model = q.get("model");
-    let dedup = q.get("dedup").unwrap_or("false").parse::<bool>()?;
-    let mut recent = db.prepare(
-        "SELECT id,source,payload FROM audits
-         WHERE (?1 IS NULL OR (coalesce(channel_slug,'front')=?1 AND source!='legacy'))
-           AND (?2 IS NULL OR instr(lower(model),lower(?2))>0
-              OR instr(lower(json_extract(payload,'$.requestedModel')),lower(?2))>0)
-           AND (?3 IS NULL OR source=?3)
-         ORDER BY id DESC LIMIT ?4",
-    )?;
-    let merge = dedup && layer.is_none() && channel.is_none();
-    // Each logical request consumes at most two rows. Look up the older half
-    // by index even when it falls outside the recent list.
-    let mut rows = recent.query(params![
-        channel,
-        model,
-        layer,
-        if merge { 200 } else { 100 }
-    ])?;
-    let mut other = db.prepare(
-        "SELECT id,payload FROM audits WHERE json_extract(payload,'$.responseId')=?1
-         AND source=?2 AND id<?3 AND (?4 IS NULL OR instr(lower(model),lower(?4))>0
-              OR instr(lower(json_extract(payload,'$.requestedModel')),lower(?4))>0)
-         ORDER BY id DESC",
-    )?;
-    let mut paired = HashSet::new();
-    let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        if paired.contains(&id) {
-            continue;
-        }
-        let source: String = row.get(1)?;
-        let mut audit: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        if dedup {
-            audit["layers"] = json!([source]);
-        }
-        if merge
-            && matches!(source.as_str(), "front" | "channel")
-            && let Some(response_id) = audit["responseId"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-        {
-            let opposite = if source == "front" {
-                "channel"
-            } else {
-                "front"
-            };
-            let mut matches = other.query(params![response_id, opposite, id, model])?;
-            while let Some(pair) = matches.next()? {
-                if !paired.insert(pair.get::<_, i64>(0)?) {
-                    continue;
-                }
-                if source == "front" {
-                    audit = serde_json::from_str(&pair.get::<_, String>(1)?)?;
-                }
-                audit["pairedLayer"] = json!("front");
-                audit["layers"] = json!(["channel", "front"]);
-                break;
-            }
-        }
-        result.push(audit);
-        if result.len() == 100 {
-            break;
-        }
-    }
-    Ok(Value::Array(result))
+pub fn incidents(db: &Connection, cfg: &ServerConfig) -> Result<Value> {
+    history::page(db, cfg, &Filters::default(), true)
 }
 
 fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<Value>> {
@@ -336,6 +290,17 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
     let v = match (method.as_str(), parts.as_slice()) {
         ("GET", ["breakers"]) => breaker::status(&db, &admin.cfg, slug)?,
         ("GET", ["control-log"]) => storage::control_log(&db)?,
+        ("POST", ["quotas", id, "silence"]) => {
+            #[derive(serde::Deserialize)]
+            struct Silence {
+                minutes: u32,
+            }
+            crate::quota::silence(
+                &db,
+                id.parse()?,
+                serde_json::from_slice::<Silence>(body)?.minutes,
+            )?
+        }
         ("GET", ["quotas"]) => crate::quota::list(&db, &admin.cfg)?,
         ("POST", ["quotas", "check"]) => {
             let handle = tokio::runtime::Handle::current();
@@ -378,7 +343,7 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
         }
         ("GET", ["probes"]) => json!(storage::values(
             &db,
-            "SELECT payload FROM probe_runs WHERE source='active' ORDER BY json_extract(payload,'$.status') IN ('QUEUED','RUNNING','CANCELLING') DESC,id DESC LIMIT 100",
+            "SELECT json_remove(payload,'$.results') FROM probe_runs WHERE source='active' ORDER BY json_extract(payload,'$.status') IN ('QUEUED','RUNNING','CANCELLING') DESC,id DESC LIMIT 100",
             []
         )?),
         ("GET", ["probes", id]) => return scheduler::detail(&db, id.parse()?),
@@ -395,25 +360,33 @@ fn api(admin: &Admin, method: &Method, uri: &Uri, body: &[u8]) -> Result<Option<
             }
             json!(storage::values(
                 &db,
-                "SELECT payload FROM health_snapshots WHERE channel_slug IS ? ORDER BY id DESC LIMIT 200",
+                "SELECT payload FROM health_snapshots WHERE channel_slug IS ? AND model<>'' ORDER BY id DESC LIMIT 200",
                 [(*slug != "front").then_some(*slug)]
             )?)
         }
-        ("GET", ["metrics"]) => metrics(&db, Some(admin.dropped.load(Ordering::Relaxed)))?,
-        ("GET", ["audits"]) => audits(&db, &filters)?,
-        ("GET", ["baselines"]) => storage::baselines(&db)?,
+        ("GET", ["metrics"]) => metrics(&db, Some(&admin.dropped))?,
+        ("GET", [kind @ ("audits" | "incidents")]) => {
+            history::page(&db, &admin.cfg, &filters, *kind == "incidents")?
+        }
+        ("GET", [kind @ ("audits" | "incidents"), id]) => {
+            return history::detail(&db, &admin.cfg, id.parse()?, *kind == "incidents");
+        }
+        ("GET", ["baselines"]) => storage::baselines(&db, admin.cfg.anomaly.warmup_samples)?,
         ("POST", ["baselines", "freeze"]) => {
             let v: Value = serde_json::from_slice(body)?;
             storage::freeze(&mut db, v["bucket"].as_str().context("bucket required")?)?
         }
         ("POST", ["baselines", id, "activate"]) => storage::activate(&mut db, id.parse()?)?,
-        ("GET", ["incidents"]) => filtered_incidents(&db, &filters)?,
+
         ("POST", ["incidents", id, "ack"]) => {
             let id = id.parse::<i64>()?;
-            if db.execute("UPDATE incidents SET acked=1 WHERE id=?", params![id])? == 0 {
+            let tx = db.transaction()?;
+            if tx.execute("UPDATE incidents SET acked=1 WHERE id=?", params![id])? == 0 {
                 return Ok(None);
             }
-            json!({"acked":true,"id":id})
+            let cancelled = crate::notify::cancel_pending(&tx, id, None)?;
+            tx.commit()?;
+            json!({"acked":true,"id":id,"cancelled":cancelled})
         }
         _ => return Ok(None),
     };

@@ -1,0 +1,31 @@
+name: Rust audit
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup component add rustfmt clippy
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: node --check src/web/app.js && bash -n deploy/release.sh
+      - run: |
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl
+          cd target/x86_64-unknown-linux-musl/release
+          file model-audit | grep -E 'static-pie linked|statically linked'
+          sha256sum model-audit | tee SHA256SUMS
+          echo "$GITHUB_SHA" > COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-audit-musl
+          path: |
+            target/x86_64-unknown-linux-musl/release/model-audit
+            target/x86_64-unknown-linux-musl/release/SHA256SUMS
+            target/x86_64-unknown-linux-musl/release/COMMIT

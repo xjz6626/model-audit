@@ -308,6 +308,71 @@ fn historical_signature_requires_reasoning_or_an_unexpected_kind() {
 }
 
 #[test]
+fn truncated_audit_with_substituted_model_is_a_mismatch() {
+    for (completed, parse_capped, error) in [
+        (false, false, None),
+        (false, false, Some("incomplete")),
+        (true, true, None),
+    ] {
+        let mut live = Live::default();
+        let r = Audit {
+            completed,
+            parse_capped,
+            error_schema: error.map(str::to_owned),
+            returned_model: Some("gpt-5".into()),
+            ..sample()
+        };
+        let flags = check(&r, &mut live, None);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0].kind, ModelMismatch);
+        assert_eq!(live.count, 0);
+    }
+}
+
+#[test]
+fn omitted_reasoning_usage_is_a_drop_only_where_thinking_is_streamed() {
+    for (protocol, dropped) in [
+        (Protocol::Responses, false),
+        (Protocol::Chat, false),
+        (Protocol::Anthropic, true),
+        (Protocol::Gemini, true),
+    ] {
+        let r = Audit {
+            protocol,
+            requested_effort: Some("high".into()),
+            ..sample()
+        };
+        let flags = check(&r, &mut Live::default(), None);
+        assert_eq!(
+            flags.iter().any(|a| a.kind == ReasoningDropped),
+            dropped,
+            "{protocol:?}"
+        );
+    }
+}
+
+#[test]
+fn turns_without_reasoning_do_not_dilute_signature_consensus() {
+    let mut live = Live::default();
+    let mut r = sample();
+    r.reasoning_tokens = Some(50);
+    r.signature_kind = Some("openai_encrypted".into());
+    r.signature_complete = true;
+    for _ in 0..5 {
+        assert!(check(&r, &mut live, None).is_empty());
+        assert!(check(&sample(), &mut live, None).is_empty());
+    }
+    assert_eq!(live.count, 10);
+    r.signature_kind = None;
+    r.signature_complete = false;
+    assert!(
+        check(&r, &mut live, None)
+            .iter()
+            .any(|a| a.kind == SignatureMissing)
+    );
+}
+
+#[test]
 fn performance_requires_three_hits_and_soft_alerts_keep_learning() {
     let mut base = Live::default();
     let mut clean = sample();
@@ -422,4 +487,31 @@ fn confirmed_medium_fast_tps_triggers_verification_without_quarantine() {
     assert!(alert.hard());
     assert!(!alert.quarantines_baseline());
     assert_eq!(live.count, 8);
+}
+
+#[test]
+fn bucket_keys_are_bounded() {
+    let bucket = |model: &str, effort: Option<&str>| -> Value {
+        let r = Audit {
+            requested_model: Some(model.into()),
+            requested_effort: effort.map(str::to_owned),
+            requested_thinking: Some(true),
+            ..sample()
+        };
+        serde_json::from_str(&key(&r)).unwrap()
+    };
+    for (effort, expected) in [
+        (Some("low"), "low"),
+        (Some("HIGH"), "high"),
+        (Some("xhigh"), "xhigh"),
+        (Some("none"), "none"),
+        (Some("random-1"), "other"),
+        (Some("random-2"), "other"),
+        (Some(""), "enabled"),
+        (None, "enabled"),
+    ] {
+        assert_eq!(bucket("gpt-6", effort)[3], expected);
+    }
+    assert_eq!(bucket("codex/GPT-6", None)[1], "gpt-6");
+    assert_eq!(bucket(&"\u{1f4a1}".repeat(200), None)[1], "\u{1f4a1}".repeat(128));
 }

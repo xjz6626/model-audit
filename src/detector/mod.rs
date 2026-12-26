@@ -6,6 +6,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 
 pub fn classify(model: Option<&str>, protocol: Protocol) -> Provider {
@@ -58,19 +59,24 @@ pub fn median(values: &[f64]) -> Option<f64> {
     Some((sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) / 2.0)
 }
 
+// Clients choose the effort and model, so both are bounded before they name a bucket.
 pub fn key(r: &Audit) -> String {
     let effort = r
         .requested_effort
         .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| {
-            match r.requested_thinking {
-                Some(true) => "enabled",
-                Some(false) => "none",
-                None => "default",
-            }
-            .into()
-        });
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let effort = match effort.as_str() {
+        "" => match r.requested_thinking {
+            Some(true) => "enabled",
+            Some(false) => "none",
+            None => "default",
+        },
+        known @ ("none" | "low" | "medium" | "high" | "xhigh" | "max") => known,
+        _ => "other",
+    };
+    let model = identity::canonical(r.requested_model.as_deref().unwrap_or_default());
+    let model: String = model.chars().take(128).collect();
     let input = match r.input_tokens {
         None => "unknown",
         Some(0..=1023) => "small",
@@ -80,7 +86,7 @@ pub fn key(r: &Audit) -> String {
     };
     serde_json::json!([
         r.channel_slug,
-        identity::canonical(r.requested_model.as_deref().unwrap_or_default()),
+        model,
         r.protocol,
         effort,
         r.stream,
@@ -96,6 +102,18 @@ pub struct Sample {
     header: String,
     prefix: Option<String>,
     signature: Option<String>,
+    // Such turns cannot carry a signature. Older stored samples lack the field and count as reasoning.
+    #[serde(default)]
+    no_reasoning: bool,
+}
+fn reasoned(r: &Audit) -> bool {
+    r.reasoning_tokens.unwrap_or_default() > 0 || r.thinking_chars > 0 || r.thinking_blocks > 0
+}
+pub fn tool_only(r: &Audit) -> bool {
+    r.tool_argument_bytes > 0 && r.visible_text_bytes == 0
+}
+pub fn tool_dominated(r: &Audit) -> bool {
+    r.tool_argument_bytes > 0 && r.tool_argument_bytes >= r.visible_text_bytes
 }
 impl Sample {
     pub fn extract(r: &Audit, c: &Anomaly) -> Self {
@@ -103,6 +121,7 @@ impl Sample {
             header: r.headers_fingerprint.clone(),
             prefix: r.response_id.as_deref().map(id_prefix),
             signature: r.signature_kind.clone(),
+            no_reasoning: r.signature_kind.is_none() && !reasoned(r),
             ..Default::default()
         };
         let output = r.output_tokens.unwrap_or_default();
@@ -132,9 +151,7 @@ impl Sample {
             }),
         );
         metric("ttft", r.ttft_any_ms.or(r.ttft_ms).map(|n| n as f64));
-        let tool_dominated =
-            r.tool_argument_bytes > 0 && r.tool_argument_bytes >= r.visible_text_bytes;
-        if !tool_dominated && total >= c.min_output_tokens_for_reasoning_check && total > 0 {
+        if !tool_dominated(r) && total >= c.min_output_tokens_for_reasoning_check && total > 0 {
             metric("r/o", r.reasoning_tokens.map(|n| n as f64 / total as f64));
             metric(
                 "r/v",
@@ -205,6 +222,35 @@ impl Live {
         self.drift.clear();
         self.streaks.clear();
     }
+    pub fn progress(&self, goal: usize) -> Value {
+        let goal = goal.max(1);
+        let mut result = json!({});
+        for metric in [
+            "tps",
+            "ttft",
+            "r/o",
+            "r/v",
+            "thinking",
+            "reasoningTokens",
+            "billing",
+            "cache",
+            "gap50",
+            "gap95",
+            "size50",
+            "size95",
+            "burst",
+            "empty",
+        ] {
+            let count = self
+                .short
+                .iter()
+                .filter(|s| s.metrics.contains_key(metric))
+                .count();
+            result[metric] =
+                json!({"valid":count,"required":goal,"percent":(100*count/goal).min(100)});
+        }
+        result
+    }
     pub fn summary(&self) -> BTreeMap<String, f64> {
         let mut series: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for sample in &self.short {
@@ -233,10 +279,7 @@ pub fn evaluate(
 ) -> (Vec<Alert>, Performance) {
     let mut alerts = vec![];
     let mut performance = Performance::new();
-    if !r.completed
-        || !(200..300).contains(&r.status)
-        || r.error_schema.is_some()
-        || r.parse_capped
+    if !(200..300).contains(&r.status)
         || r.protocol == Protocol::Other
         || r.requested_model.as_deref().is_none_or(str::is_empty)
         || matches!(r.source, AuditSource::Probe | AuditSource::Legacy)
@@ -254,19 +297,27 @@ pub fn evaluate(
             ));
         }
     }
+    // The proxy labels truncated streams with an error schema and clears the
+    // returned model on real upstream errors, so identity is checked first.
+    if !r.completed || r.error_schema.is_some() || r.parse_capped {
+        return (alerts, performance);
+    }
     let mut flag = |kind, severity, msg: &str| alerts.push(Alert::new(kind, severity, msg.into()));
     let effort = r
         .requested_effort
         .as_deref()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let tool_only = r.tool_argument_bytes > 0 && r.visible_text_bytes == 0;
+
     if (matches!(effort.as_str(), "medium" | "high" | "xhigh" | "max")
         || (effort.is_empty() && r.requested_thinking == Some(true)))
         && requested != "aws-quick/fast"
-        && !tool_only
+        && !tool_only(r)
         && r.output_tokens.unwrap_or_default() >= cfg.min_output_tokens_for_reasoning_check
-        && r.reasoning_tokens.unwrap_or_default() == 0
+        && match r.reasoning_tokens {
+            Some(n) => n == 0,
+            None => matches!(r.protocol, Protocol::Anthropic | Protocol::Gemini),
+        }
         && r.thinking_chars == 0
         && r.thinking_blocks == 0
     {
@@ -287,21 +338,20 @@ pub fn evaluate(
     } else {
         cfg.warmup_samples.clamp(1, window)
     };
-    let changed = |observed: Option<&str>, values: Vec<&str>| {
+    let changed = |observed: Option<&str>, total: usize, values: Vec<&str>| {
         let mut counts = BTreeMap::new();
         for value in values {
             *counts.entry(value).or_insert(0usize) += 1;
         }
-        base.short.len() >= warm
+        total >= warm
             && counts
                 .into_iter()
-                .any(|(value, n)| n * 5 >= base.short.len() * 4 && Some(value) != observed)
+                .any(|(value, n)| n * 5 >= total * 4 && Some(value) != observed)
     };
-    let reasoning =
-        r.reasoning_tokens.unwrap_or_default() > 0 || r.thinking_chars > 0 || r.thinking_blocks > 0;
-    if ((sample.signature.is_some() || reasoning)
+    if ((sample.signature.is_some() || reasoned(r))
         && changed(
             sample.signature.as_deref(),
+            base.short.iter().filter(|s| !s.no_reasoning).count(),
             base.short
                 .iter()
                 .filter_map(|s| s.signature.as_deref())
@@ -313,6 +363,7 @@ pub fn evaluate(
     }
     if changed(
         Some(&sample.header),
+        base.short.len(),
         base.short
             .iter()
             .map(|s| s.header.as_str())
@@ -324,6 +375,7 @@ pub fn evaluate(
     if sample.prefix.is_some()
         && changed(
             sample.prefix.as_deref(),
+            base.short.len(),
             base.short
                 .iter()
                 .filter_map(|s| s.prefix.as_deref())

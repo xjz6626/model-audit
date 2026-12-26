@@ -103,3 +103,13 @@ progress.stale{accent-color:var(--muted)}
   .attention .sec-head{flex-wrap:wrap;padding:10px 12px}
   .attention h2,.attention a{padding:0}
 }
+#history{padding:0}#history .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}
+#history .controls label{min-width:0}
+.poll{padding:6px 0 12px}.pager{justify-content:center;padding-bottom:20px}
+dialog{padding:20px;width:min(600px,94vw);max-height:85vh;overflow:auto;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:15px}
+dialog::backdrop{background:#06111c99}dialog h2{padding:0;flex:1}
+dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:12px;margin-top:20px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+section:has(.quota-bar) td:nth-child(n+6){white-space:normal;overflow-wrap:anywhere;max-width:165px}
+section:has(.quota-bar) td:last-child{max-width:180px;color:var(--muted)}
+@media(max-width:980px){section:has(.quota-bar) td:last-child{grid-column:1/-1;max-width:none}section:has(.quota-bar) td:nth-child(n+6){max-width:none}}
+@media(max-width:520px){header .bar{flex-wrap:wrap}#history .controls{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px}#history input{padding-inline:5px;font-size:13px}.pager{font-size:13px}dialog{padding:15px}}

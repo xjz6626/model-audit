@@ -525,12 +525,13 @@ impl Sse {
             && r.stop_reason.is_some();
     }
     pub fn feed(&mut self, r: &mut Audit, chunk: &[u8], ms: f64) {
-        if r.parse_capped {
+        if r.response_capped {
             return;
         }
         for part in chunk.split_inclusive(|b| *b == b'\n') {
             self.event_len += part.len();
             if self.line.len() + part.len() > 65536 || self.event_len > 131072 {
+                r.response_capped = true;
                 r.parse_capped = true;
                 return;
             }
@@ -557,7 +558,6 @@ impl Sse {
         }
     }
     pub fn finish(&mut self, r: &mut Audit, duration: Duration) {
-        self.feed(r, b"\n\n", duration.as_secs_f64() * 1000.);
         self.timing.finish(r, duration);
         self.intervals.sort_unstable_by(f64::total_cmp);
         self.sizes.sort_unstable_by(f64::total_cmp);

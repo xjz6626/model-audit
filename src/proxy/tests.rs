@@ -134,14 +134,7 @@ fn sse(protocol: Protocol, frames: &[Value]) -> Audit {
     let mut s = Sse::default();
     s.feed(&mut r, b": ping\n\ndata: broken\n\ndata: [DONE]\n\n", 0.0);
     for (i, frame) in frames.iter().enumerate() {
-        let data = format!(
-            "event: fixture\r\ndata: {frame}{}",
-            if i + 1 == frames.len() {
-                ""
-            } else {
-                "\r\n\r\n"
-            }
-        );
+        let data = format!("event: fixture\r\ndata: {frame}\r\n\r\n");
         for byte in data.as_bytes().chunks(1) {
             s.feed(&mut r, byte, 100.0 * i as f64);
         }
@@ -291,7 +284,7 @@ fn bounded_parsers_and_cadence() {
     buf.push(&vec![1; JSON_CAP]);
     assert!(!buf.capped);
     buf.push(&[1]);
-    assert!(buf.capped && buf.body.is_empty());
+    assert!(buf.capped && buf.body.capacity() == 0);
     for chunk in [
         vec![b'a'; 65537],
         format!(
@@ -362,4 +355,199 @@ fn distinct_signature_formats_and_fragments() {
         &json!({"output":[{"type":"reasoning","encrypted_content":"YWJj"}]}),
     );
     assert_eq!(o.signature_kind.as_deref(), Some("openai_encrypted"));
+}
+
+#[test]
+fn request_cap_does_not_block_sse_or_synthesize_terminal() {
+    for (suffix, end) in [("\n", false), ("\n\n", true)] {
+        let mut r = audit(Responses);
+        r.request_capped = true;
+        r.parse_capped = true;
+        let mut s = Sse::default();
+        s.feed(&mut r, format!("data: [DONE]{suffix}").as_bytes(), 1.);
+        s.finish(&mut r, Duration::from_secs(1));
+        assert_eq!(s.terminal, end);
+    }
+}
+
+#[test]
+fn disconnect_after_terminal_preserves_both_facts() {
+    for (terminal, error, complete) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let mut r = Audit {
+            status: 200,
+            error_schema: error.then(|| "error".into()),
+            ..Default::default()
+        };
+        finish_status(&mut r, "client_disconnect", true, terminal);
+        assert_eq!(r.transport_end, "client_disconnect");
+        assert_eq!(r.protocol_terminal, terminal);
+        assert_eq!(r.completed, complete);
+    }
+}
+
+#[test]
+fn unsafe_paths_are_rejected() {
+    for path in [
+        "/v1/./messages",
+        "/u/a/../b",
+        "/v1/messages/%2e%2E/models",
+        "/v1/.%2e",
+        "/v1/%2E/models",
+        "/v1/..%2Fmodels",
+        "/v1\\models",
+        "/v1/%5Cmodels",
+    ] {
+        assert!(unsafe_path(path), "{path}");
+    }
+    for path in ["/", "/v1/messages", "/v1/models/gpt-6.1", "/v1/a..b/.well"] {
+        assert!(!unsafe_path(path), "{path}");
+    }
+}
+
+#[test]
+fn truncated_sse_retains_model_unless_upstream_failed() {
+    let start = json!({"type":"message_start","message":{"id":"msg_01","model":"swapped"}});
+    let failure = json!({"type":"error","error":{"type":"overloaded_error"}});
+    for (reason, status, error, termination, retained) in [
+        ("eof", 200, false, "incomplete", true),
+        ("stream_error", 200, false, "stream_error", true),
+        ("client_disconnect", 200, false, "client_disconnect", true),
+        ("eof", 200, true, "upstream_error", false),
+        ("eof", 500, false, "http_error", false),
+    ] {
+        let mut r = audit(Anthropic);
+        r.status = status;
+        let mut s = Sse::default();
+        s.feed(&mut r, format!("data: {start}\n\n").as_bytes(), 1.);
+        if error {
+            s.feed(&mut r, format!("data: {failure}\n\n").as_bytes(), 2.);
+        }
+        settle(&mut r, &mut s, Duration::from_secs(1), reason, true);
+        assert_eq!(r.termination_reason, termination);
+        assert_eq!(r.returned_model.as_deref(), retained.then_some("swapped"));
+        assert_eq!(r.response_id.as_deref(), retained.then_some("msg_01"));
+    }
+}
+
+#[test]
+fn audited_protocols_request_identity_encoding() {
+    for (protocol, expected) in [(Anthropic, "identity"), (Other, "gzip, br")] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
+        forward_headers(&mut headers, protocol);
+        assert_eq!(headers[header::ACCEPT_ENCODING], expected);
+    }
+}
+
+#[test]
+fn sample_counts_merge_case_variants_and_skip_nulls() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    storage::init(&mut db, &config::parse_config("{}").unwrap()).unwrap();
+    for (model, payload) in [
+        (
+            Some("gpt-6"),
+            json!({"provider":"other","requestedModel":"GPT-6","alerts":[]}),
+        ),
+        (
+            Some("gpt-6"),
+            json!({"provider":"other","requestedModel":"gpt-6","alerts":[]}),
+        ),
+        (
+            Some("gpt-6"),
+            json!({"provider":"other","requestedModel":"gpt-6","alerts":[{}]}),
+        ),
+        (Some("gpt-6"), json!({"provider":"other","alerts":[]})),
+        (
+            None,
+            json!({"provider":"other","requestedModel":"x","alerts":[]}),
+        ),
+        (Some(""), json!({"provider":"other","requestedModel":""})),
+    ] {
+        db.execute(
+            "INSERT INTO audits(ts,source,model,completed,payload) VALUES('','front',?,1,?)",
+            rusqlite::params![model, payload.to_string()],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        sample_counts(&db).unwrap(),
+        json!({"other::gpt-6":{"key":"other::gpt-6","sampleCount":2}})
+    );
+}
+
+fn request(method: Method, url: &str, body: Body, aborted: &Arc<AtomicBool>) -> reqwest::RequestBuilder {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut headers = HeaderMap::new();
+    let request = attach_body(
+        client.request(method, url),
+        &mut headers,
+        body,
+        Chat,
+        Arc::default(),
+        aborted.clone(),
+    );
+    request.headers(headers)
+}
+
+#[test]
+fn only_real_request_bodies_are_forwarded() {
+    for method in [Method::GET, Method::POST, Method::DELETE, Method::OPTIONS] {
+        for (body, present) in [(Body::empty(), false), (Body::from("{}"), true)] {
+            let sent = request(method.clone(), "http://localhost/", body, &Arc::default())
+                .build()
+                .unwrap();
+            assert_eq!(sent.body().is_some(), present, "{method}");
+            assert_eq!(
+                sent.headers().contains_key(header::TRANSFER_ENCODING),
+                present,
+                "{method}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_failures_are_attributed() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = (format!("http://{}/", silent.local_addr().unwrap()), silent);
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    let broken = Body::from_stream(futures_util::stream::iter([
+        Ok("{"),
+        Err(std::io::Error::other("client went away")),
+    ]));
+    for (url, body, limit, status, reason) in [
+        (&silent.0, Body::empty(), 50, 504, "upstream_timeout"),
+        (&refused, Body::empty(), 5000, 502, "connection_failure"),
+        (&silent.0, broken, 5000, 400, "client_disconnect"),
+    ] {
+        let aborted = Arc::default();
+        let request = request(Method::POST, url, body, &aborted);
+        let failure = send(request, Duration::from_millis(limit), &aborted)
+            .await
+            .unwrap_err();
+        assert_eq!((failure.0.as_u16(), failure.1), (status, reason));
+    }
+}
+
+#[tokio::test]
+async fn idle_body_ends_cleanly_and_releases_its_permit() {
+    let permits = Arc::new(Semaphore::new(1));
+    let stalled = futures_util::stream::iter([Ok::<_, std::io::Error>("abc")])
+        .chain(futures_util::stream::pending());
+    let upstream = axum::http::Response::new(reqwest::Body::wrap_stream(stalled));
+    let body = plain_body(
+        upstream.into(),
+        Duration::from_millis(50),
+        permits.clone().try_acquire_owned().unwrap(),
+    );
+    assert_eq!(permits.available_permits(), 0);
+    let data = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(&data[..], b"abc");
+    assert_eq!(permits.available_permits(), 1);
 }

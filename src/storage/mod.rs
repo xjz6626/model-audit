@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Write},
-    path::Path,
+    path::{Component, Path},
+    time::{Duration, Instant},
 };
-pub use writer::Writer;
+pub use writer::{Writer, WriterStats};
 
 pub const DB: &str = "data/model-audit.sqlite3";
 pub fn open() -> Result<Connection> {
@@ -22,7 +23,7 @@ pub fn open() -> Result<Connection> {
 }
 fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA busy_timeout=3000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=512; PRAGMA foreign_keys=ON;")?;
+    db.execute_batch("PRAGMA busy_timeout=3000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=512; PRAGMA journal_size_limit=67108864; PRAGMA foreign_keys=ON;")?;
     Ok(db)
 }
 pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
@@ -39,6 +40,14 @@ pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
             [],
         )?;
     }
+    // The schema indexes response_id, so an existing table needs the column first.
+    if tx.table_exists(None, "audits")? && !tx.column_exists(None, "audits", "response_id")? {
+        tx.execute("ALTER TABLE audits ADD COLUMN response_id TEXT", [])?;
+        tx.execute(
+            "UPDATE audits SET response_id=json_extract(payload,'$.responseId') WHERE response_id IS NULL",
+            [],
+        )?;
+    }
     tx.execute_batch(include_str!("schema.sql"))?;
     let has_clean_streak = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('incidents') WHERE name='clean_streak')",
@@ -50,6 +59,9 @@ pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
             "ALTER TABLE incidents ADD COLUMN clean_streak INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    if !tx.column_exists(None, "telegram_replies", "markup")? {
+        tx.execute("ALTER TABLE telegram_replies ADD COLUMN markup TEXT", [])?;
     }
     let upgrade_outbox = !tx.column_exists(None, "notification_outbox", "recipient")?;
     if upgrade_outbox {
@@ -81,8 +93,42 @@ pub fn init(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
         tx.execute("DROP TABLE legacy_deliveries", [])?;
     }
     if !has_receipts {
+        if tx.column_exists(None, "notification_outbox", "incident_id")? {
+            tx.execute("UPDATE notification_outbox SET payload=json_set(payload,'$.incidentId',incident_id)
+                WHERE incident_id IS NOT NULL AND json_extract(payload,'$.incidentId') IS NULL", [])?;
+        }
         migrate_alerts(&tx)?;
     }
+    let mut upgraded = false;
+    for (column, ty) in [
+        ("incident_id", "INTEGER"),
+        ("merge_until", "INTEGER"),
+        ("phase", "TEXT NOT NULL DEFAULT 'alert'"),
+        ("delivery_state", "TEXT NOT NULL DEFAULT 'ready'"),
+    ] {
+        if !tx.column_exists(None, "notification_outbox", column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE notification_outbox ADD COLUMN {column} {ty}"
+            ))?;
+            upgraded = true;
+        }
+    }
+    if upgraded {
+        tx.execute_batch("UPDATE notification_outbox SET
+          phase=CASE WHEN json_extract(payload,'$.severity')='recovery' THEN 'recovery' ELSE 'alert' END,
+          merge_until=CASE WHEN json_extract(payload,'$.severity')='medium' THEN created_at+900 END,
+          delivery_state=CASE WHEN sent_at IS NOT NULL THEN 'sent'
+            WHEN attempts>=8 OR next_attempt>=253402300799 THEN 'failed' WHEN attempts>0 THEN 'retry'
+            WHEN json_extract(payload,'$.severity')='medium' THEN 'merging' ELSE 'ready' END,
+          incident_id=coalesce(json_extract(payload,'$.incidentId'),(SELECT id FROM incidents i WHERE i.channel_slug IS json_extract(notification_outbox.payload,'$.channelSlug')
+            AND i.model=json_extract(notification_outbox.payload,'$.model') AND i.rule_id=json_extract(notification_outbox.payload,'$.type')
+            AND unixepoch(i.ts)<=created_at AND (i.state='open' OR unixepoch(i.updated_at)>=created_at) ORDER BY id DESC LIMIT 1));")?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS delivery_incident ON notification_outbox(incident_id,destination,phase,delivery_state);
+        CREATE TRIGGER IF NOT EXISTS detach_incident AFTER DELETE ON incidents BEGIN
+            UPDATE notification_outbox SET incident_id=NULL WHERE incident_id=OLD.id;
+        END;
+        CREATE INDEX IF NOT EXISTS delivery_active ON notification_outbox(next_attempt,id) WHERE sent_at IS NULL AND delivery_state NOT IN ('cancelled','failed','sent');")?;
     tx.execute("DELETE FROM channels", [])?;
     for c in &cfg.channels {
         tx.execute(
@@ -146,14 +192,14 @@ fn live(db: &Connection, key: &str) -> Result<Live> {
         .transpose()?
         .unwrap_or_default())
 }
-pub fn baselines(db: &Connection) -> Result<Value> {
+pub fn baselines(db: &Connection, warm: usize) -> Result<Value> {
     let mut stmt =
         db.prepare("SELECT bucket,ts,payload FROM live_baselines ORDER BY ts DESC LIMIT 500")?;
     let mut rows = stmt.query([])?;
     let mut short = vec![];
     while let Some(row) = rows.next()? {
         let b: Live = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        short.push(json!({"bucket":row.get::<_,String>(0)?,"ts":row.get::<_,String>(1)?,"count":b.count,"samples":b.short.len(),"metrics":b.summary()}));
+        short.push(json!({"bucket":row.get::<_,String>(0)?,"ts":row.get::<_,String>(1)?,"count":b.count,"samples":b.short.len(),"metrics":b.summary(),"progress":b.progress(warm.clamp(1,20))}));
     }
     let golden = values(
         db,
@@ -231,13 +277,24 @@ pub fn values(db: &Connection, query: &str, p: impl rusqlite::Params) -> Result<
 }
 
 fn reliability(db: &Connection, r: &mut Audit, model: &str) -> Result<()> {
-    let mut stmt=db.prepare_cached("SELECT error_schema FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') ORDER BY id DESC LIMIT 19")?;
+    let category = |status: u16, err: bool| match status {
+        429 => "rate_limit",
+        400..=499 => "input",
+        500..=599 => "upstream",
+        _ if err => "upstream",
+        _ => "ok",
+    };
+    r.failure_class = category(r.status, r.error_schema.is_some()).into();
+    if model.is_empty() || r.failure_class == "input" || (!r.completed && r.failure_class == "ok") {
+        return Ok(());
+    }
+    let mut stmt=db.prepare_cached("SELECT status,error_schema FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND (status NOT BETWEEN 400 AND 499 OR status=429) AND (completed=1 OR error_schema IS NOT NULL OR status>=500 OR status=429) ORDER BY id DESC LIMIT 19")?;
     let recent = stmt
         .query_map(params![r.channel_slug, model], |row| {
-            row.get::<_, Option<String>>(0)
+            Ok((row.get::<_, u16>(0)?, row.get::<_, Option<String>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let errors: Vec<_> = recent.iter().flatten().collect();
+    let errors: Vec<_> = recent.iter().filter_map(|(_, e)| e.as_ref()).collect();
     if let Some(schema) = &r.error_schema
         && errors.len() >= 3
         && errors.iter().take(3).all(|x| *x != schema)
@@ -248,13 +305,16 @@ fn reliability(db: &Connection, r: &mut Audit, model: &str) -> Result<()> {
             "上游错误响应结构发生变化".into(),
         ));
     }
-    let n = errors.len() + usize::from(r.error_schema.is_some());
-    if n >= 3 && n * 4 > recent.len() {
-        r.alerts.push(Alert::new(
-            AlertType::Availability,
-            Severity::High,
-            format!("上游连续失败 {n}/{} 次", recent.len() + 1),
-        ));
+    let limited = recent.iter().filter(|(s, _)| *s == 429).count() + usize::from(r.status == 429);
+    let failed = recent
+        .iter()
+        .filter(|(s, e)| category(*s, e.is_some()) == "upstream")
+        .count()
+        + usize::from(r.failure_class == "upstream");
+    let n = limited + failed;
+    let total = recent.len() + 1;
+    if n >= 3 && n * 4 > total {
+        r.alerts.push(Alert::new(AlertType::Availability,Severity::High,format!("最近 {total} 次有效请求失败 {n} 次（{:.1}%，限流 {limited} 次，上游或连接异常 {failed} 次）",100.*n as f64/total as f64)));
     }
     Ok(())
 }
@@ -276,11 +336,12 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         base.reset_drift(id);
     }
     let reference = golden.map(|(_, s)| serde_json::from_str(&s)).transpose()?;
+    let no_aliases = Aliases::default();
     let aliases = cfg
         .channels
         .iter()
         .find(|c| Some(&c.slug) == r.channel_slug.as_ref())
-        .map(|c| &c.allowed_aliases);
+        .map_or(&no_aliases, |c| &c.allowed_aliases);
     r.alerts.clear();
     let passive = !matches!(r.source, AuditSource::Legacy | AuditSource::Probe);
     if passive {
@@ -292,7 +353,7 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         &mut base,
         reference.as_ref(),
         &cfg.anomaly,
-        aliases.unwrap_or(&Aliases::default()),
+        aliases,
     );
     r.alerts.extend(alerts);
     if passive
@@ -309,14 +370,20 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
         )?;
     }
     let payload = config::redact(&serde_json::to_string(&r)?, "");
-    db.execute("INSERT INTO audits(ts,source,channel_slug,model,bucket,status,completed,error_schema,payload) VALUES(?,?,?,?,?,?,?,?,?)",
+    db.execute("INSERT INTO audits(ts,source,channel_slug,model,bucket,status,completed,error_schema,payload,response_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,json_extract(?9,'$.responseId'))",
         params![r.ts,json!(r.source).as_str(),r.channel_slug,model,key,r.status,r.completed,r.error_schema,payload])?;
     let id = db.last_insert_rowid();
     db.execute(
         "INSERT INTO audit_features VALUES(?,?)",
         params![id, serde_json::to_string(&features)?],
     )?;
-    incidents(db, cfg, r, &model, Observation::Passive(&performance))?;
+    incidents(db, cfg, r, &model, Observation::Passive(&performance), Some(id))?;
+    if model.is_empty()
+        || (!r.completed && !matches!(r.failure_class.as_str(), "upstream" | "rate_limit"))
+        || r.response_capped
+    {
+        return Ok(());
+    }
     let score = snapshot(db, r, &model, Some(id))?;
     if !model.is_empty()
         && let Some(slug) = &r.channel_slug
@@ -328,7 +395,7 @@ fn persist(db: &Connection, cfg: &ServerConfig, r: &mut Audit) -> Result<()> {
             .any(|a| a.kind == AlertType::ModelMismatch && a.severity == Severity::Critical)
         {
             use identity::IdentityVerdict::*;
-            match identity::resolve(&model, r.returned_model.as_ref().unwrap(), aliases.unwrap()) {
+            match identity::resolve(&model, r.returned_model.as_ref().unwrap(), aliases) {
                 FamilyMismatch => Some("FamilyMismatch"),
                 TierMismatch => Some("TierMismatch"),
                 _ => None,
@@ -361,8 +428,10 @@ fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<
     )?;
     let mut rows = stmt.query(params![r.channel_slug, model])?;
     while let Some(row) = rows.next()? {
-        let kind = serde_json::from_value(json!(row.get::<_, String>(0)?))?;
-        let severity = serde_json::from_value(json!(row.get::<_, String>(1)?))?;
+        let Ok(kind) = serde_json::from_value(json!(row.get::<_, String>(0)?)) else {
+            continue;
+        };
+        let severity =serde_json::from_value(json!(row.get::<_, String>(1)?))?;
         active.push((kind, severity, row.get::<_, i64>(2)?));
     }
     let mut observed = vec![];
@@ -376,7 +445,9 @@ fn snapshot(db: &Connection, r: &Audit, model: &str, id: Option<i64>) -> Result<
     )?;
     let mut rows = stmt.query(params![r.channel_slug, model])?;
     while let Some(row) = rows.next()? {
-        let kind = serde_json::from_value(json!(row.get::<_, String>(0)?))?;
+        let Ok(kind) = serde_json::from_value(json!(row.get::<_, String>(0)?)) else {
+            continue;
+        };
         observed.push((kind, row.get::<_, f64>(1)?, row.get::<_, i64>(2)?));
     }
     let mut score = health::score(r, active, observed);
@@ -406,7 +477,9 @@ impl Observation<'_> {
         if rule.starts_with("PROBE_") || rule.starts_with("QUOTA_") || rule == "FPD_DEGRADATION" {
             return Ok(None);
         }
-        let kind = serde_json::from_value(json!(rule))?;
+        let Ok(kind) = serde_json::from_value::<AlertType>(json!(rule)) else {
+            return Ok(None);
+        };
         let observed = match kind {
             TpsAnomalyFast | TpsAnomalySlow | TtftDrift | SseCadenceShift => {
                 return Ok(hits.get(&kind).map(|hit| !hit));
@@ -415,6 +488,8 @@ impl Observation<'_> {
                 .returned_model
                 .as_deref()
                 .is_some_and(|m| !m.is_empty() && m != "<synthetic>"),
+            ReasoningDropped if detector::tool_only(r) => false,
+            ReasoningShrinking | ThinkingShrinking if detector::tool_dominated(r) => false,
             ReasoningDropped | ReasoningShrinking => {
                 r.reasoning_tokens.is_some_and(|v| v > 0)
                     || r.thinking_blocks > 0
@@ -433,6 +508,7 @@ impl Observation<'_> {
     }
 }
 
+// With no open incident there is nothing to hold open, so callers may clear their state.
 pub fn recovery_ready(
     db: &Connection,
     channel: Option<&str>,
@@ -440,13 +516,16 @@ pub fn recovery_ready(
     rule: &str,
     clean: bool,
 ) -> Result<bool> {
-    Ok(db.query_row(
-        "UPDATE incidents SET clean_streak=CASE WHEN ?1 THEN clean_streak+1 ELSE 0 END
-         WHERE channel_slug IS ?2 AND model=?3 AND rule_id=?4 AND state='open'
-         RETURNING clean_streak>=3",
-        params![clean, channel, model, rule],
-        |row| row.get(0),
-    )?)
+    Ok(db
+        .query_row(
+            "UPDATE incidents SET clean_streak=CASE WHEN ?1 THEN clean_streak+1 ELSE 0 END
+             WHERE channel_slug IS ?2 AND model=?3 AND rule_id=?4 AND state='open'
+             RETURNING clean_streak>=3",
+            params![clean, channel, model, rule],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(true))
 }
 
 fn incidents(
@@ -455,10 +534,13 @@ fn incidents(
     r: &Audit,
     model: &str,
     observation: Observation<'_>,
+    audit_id: Option<i64>,
 ) -> Result<()> {
     let now = Utc::now().timestamp();
-    let suppress_front = cfg.downstream.enabled
+    let suppress_front = !r.alerts.is_empty()
+        && cfg.downstream.enabled
         && r.source == AuditSource::Front
+        && r.response_id.as_deref().is_none_or(|v| v.trim().is_empty())
         && matches!(observation, Observation::Passive(_))
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM audits WHERE source='channel' AND model=?1 AND unixepoch(ts)>=unixepoch(?2)-5)",
@@ -478,11 +560,51 @@ fn incidents(
             "INSERT INTO incidents(channel_slug,model,rule_id,state,severity,ts,updated_at,occurrences,message)
              VALUES(?,?,?,'open',?,?,?,1,?) ON CONFLICT DO UPDATE SET
                updated_at=excluded.updated_at, occurrences=occurrences+1, clean_streak=0,
-               severity=excluded.severity,message=excluded.message
+               severity=CASE WHEN instr('low medium high critical',excluded.severity)>instr('low medium high critical',severity)
+                 THEN excluded.severity ELSE severity END,message=excluded.message
              RETURNING id,acked",
             params![r.channel_slug,model,rule.as_str(),severity.as_str(),r.ts,r.ts,config::redact(&a.message,"")],
             |row|Ok((row.get(0)?,row.get(1)?)))?;
-        if !acked && !suppress_front {
+        let mut paired = false;
+        if !acked
+            && a.severity != Severity::Low
+            && cfg.downstream.enabled
+            && !model.is_empty()
+            && let Some(response) = r.response_id.as_deref().filter(|v| !v.trim().is_empty())
+            && let Some(audit) = audit_id
+            && matches!(r.source, AuditSource::Channel | AuditSource::Front)
+            && (cfg.notifications.telegram.enabled || cfg.notifications.webhook.enabled)
+        {
+            let (source, opposite) = if r.source == AuditSource::Front {
+                ("front", "channel")
+            } else {
+                ("channel", "front")
+            };
+            let ms = chrono::DateTime::parse_from_rfc3339(&r.ts)?.timestamp_millis();
+            let telegram = cfg.notifications.telegram.enabled
+                .then(|| notify::recipient(&cfg.notifications, "telegram")).transpose()?;
+            let webhook = cfg.notifications.webhook.enabled
+                .then(|| notify::recipient(&cfg.notifications, "webhook")).transpose()?;
+            let peer:Option<i64>=db.query_row("SELECT audit_id FROM audit_links l WHERE response_id=?1 AND model=?2 AND rule=?3 AND source=?4 AND at_ms BETWEEN ?5-5000 AND ?5+5000 AND peer IS NULL
+                AND (?6 IS NULL OR EXISTS(SELECT 1 FROM notification_outbox n WHERE n.incident_id=l.incident_id AND destination='telegram' AND recipient=?6 AND phase='alert' AND delivery_state NOT IN ('cancelled','failed')))
+                AND (?7 IS NULL OR EXISTS(SELECT 1 FROM notification_outbox n WHERE n.incident_id=l.incident_id AND destination='webhook' AND recipient=?7 AND phase='alert' AND delivery_state NOT IN ('cancelled','failed')))
+                ORDER BY abs(at_ms-?5),audit_id LIMIT 1",params![response,model,rule.as_str(),opposite,ms,telegram,webhook],|r|r.get(0)).optional()?;
+            if let Some(other) = peer {
+                db.execute(
+                    "UPDATE audit_links SET peer=? WHERE audit_id=? AND rule=?",
+                    params![audit, other, rule.as_str()],
+                )?;
+            }
+            // A repeated rule on one audit keeps the pairing its first alert made.
+            paired = db.query_row(
+                "INSERT INTO audit_links VALUES(?,?,?,?,?,?,?,?)
+                 ON CONFLICT(audit_id,rule) DO UPDATE SET incident_id=excluded.incident_id,peer=coalesce(peer,excluded.peer)
+                 RETURNING peer IS NOT NULL",
+                params![audit, rule.as_str(), response, model, source, ms, id, peer],
+                |row| row.get(0),
+            )?;
+        }
+        if !acked && !paired && !suppress_front {
             notify::enqueue(db, &cfg.notifications, Some(id), a.severity, &data, now)?;
         }
     }
@@ -509,6 +631,7 @@ fn incidents(
                 "UPDATE incidents SET state='recovered',updated_at=? WHERE id=?",
                 params![r.ts, id],
             )?;
+            notify::cancel_pending(db, id, Some(now))?;
             let data = json!({"ts":r.ts,"severity":"recovery","type":rule,"model":model,"channelSlug":r.channel_slug,"message":"异常已恢复"});
             notify::enqueue(
                 db,
@@ -569,9 +692,10 @@ pub fn probe_result(
         &r,
         &model,
         Observation::Probe(rule.as_str().unwrap()),
+        None,
     )?;
     // Preserve the latest measured passive coverage when an active grade arrives.
-    if let Some(data)=values(db,"SELECT payload FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND unixepoch(ts)>unixepoch()-21600 ORDER BY id DESC LIMIT 1",params![r.channel_slug,model])?.pop(){
+    if let Some(data)=values(db,"SELECT payload FROM audits WHERE channel_slug IS ? AND model=? AND source IN ('front','channel') AND completed=1 AND unixepoch(ts)>unixepoch()-21600 ORDER BY id DESC LIMIT 1",params![r.channel_slug,model])?.pop(){
         let mut latest:Audit=serde_json::from_value(data)?;
         latest.ts=r.ts;
         return snapshot(db,&latest,&model,None).map(|_|())
@@ -606,6 +730,7 @@ pub fn verification(cfg: &ServerConfig, v: &VerifyRecord) -> Result<()> {
         &r,
         &identity::canonical(&v.requested_model),
         Observation::Probe("FPD_DEGRADATION"),
+        None,
     )?;
     tx.commit()?;
     Ok(())
@@ -625,13 +750,13 @@ pub fn migrate(db: &mut Connection, path: &Path) -> Result<usize> {
             continue;
         }
         let fields = match name {
-            "audit" => ",model,status,completed,error_schema",
+            "audit" => ",model,status,completed,error_schema,response_id",
             "alerts" => ",model,rule_id",
             _ => "",
         };
         let extra = match name {
             "audit" => {
-                ",json_extract(?3,'$.requestedModel'),json_extract(?3,'$.status'),json_extract(?3,'$.completed'),json_extract(?3,'$.errorSchema')"
+                ",json_extract(?3,'$.requestedModel'),json_extract(?3,'$.status'),json_extract(?3,'$.completed'),json_extract(?3,'$.errorSchema'),json_extract(?3,'$.responseId')"
             }
             "alerts" => ",json_extract(?3,'$.requestedModel'),json_extract(?3,'$.type')",
             _ => "",
@@ -679,85 +804,154 @@ pub fn export(db: &Connection, mut out: impl Write) -> Result<()> {
         ("alert", "evidence"),
         ("verify", "probe_runs"),
     ] {
-        let mut stmt = db.prepare(&format!(
-            "SELECT payload,source,channel_slug FROM {table} ORDER BY id"
-        ))?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let mut v: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
-            v["recordType"] = json!(kind);
-            v["source"] = json!(row.get::<_, String>(1)?);
-            v["channelSlug"] = json!(row.get::<_, Option<String>>(2)?);
-            writeln!(out, "{v}")?;
+        let max_id: i64 = db.query_row(
+            &format!("SELECT coalesce(max(rowid),0) FROM {table}"),
+            [],
+            |r| r.get(0),
+        )?;
+        let mut last = 0;
+        loop {
+            // Finish each read before writing so a slow consumer never pins the WAL.
+            let page = export_page(db, table, last, max_id)?;
+            let Some(row) = page.last() else { break };
+            last = row.0;
+            for (_, payload, source, channel) in page {
+                let mut v: Value = serde_json::from_str(&payload)?;
+                v["recordType"] = json!(kind);
+                v["source"] = json!(source);
+                v["channelSlug"] = json!(channel);
+                writeln!(out, "{v}")?;
+            }
         }
     }
     Ok(())
+}
+type ExportRow = (i64, String, String, Option<String>);
+fn export_page(db: &Connection, table: &str, last: i64, max_id: i64) -> Result<Vec<ExportRow>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT rowid,payload,source,channel_slug FROM {table} WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 500"
+    ))?;
+    let rows = stmt.query_map([last, max_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 fn used_bytes(db: &Connection) -> Result<u64> {
     Ok(db.query_row("SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size",[],|r|r.get(0))?)
 }
 fn enforce_budget(db: &mut Connection, cfg: &ServerConfig) -> Result<()> {
     if used_bytes(db)? > cfg.max_disk_bytes {
-        prune(db, cfg.retention_days, cfg.max_disk_bytes)?;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        prune_until(db, cfg.retention_days, cfg.max_disk_bytes, Some(deadline))?;
     }
     Ok(())
 }
 
-pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
-    let cutoff = Utc::now().timestamp() - i64::from(days.max(1)) * 86400;
-    let tx = db.transaction()?;
+fn unlink_artifact(path: &str) {
+    let path = Path::new(path);
+    if path.starts_with("data/artifacts")
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+        && let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("artifact cleanup {}: {err}", path.display());
+    }
+}
+fn prune_artifacts(db: &Connection, cutoff: i64, expired: impl Fn() -> bool) -> Result<usize> {
+    let mut stmt = db.prepare("DELETE FROM artifacts WHERE rowid IN (SELECT rowid FROM artifacts WHERE unixepoch(ts)<? LIMIT 128) RETURNING path")?;
     let mut n = 0;
-    n+=tx.execute("DELETE FROM probe_runs WHERE unixepoch(ts)<? AND id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",[cutoff])?;
-    n += tx.execute(
-        "DELETE FROM health_snapshots WHERE audit_id IS NULL AND unixepoch(ts)<?",
-        [cutoff],
-    )?;
-    tx.execute("DELETE FROM breaker_signals WHERE updated_at<?", [cutoff])?;
-    tx.execute(
+    loop {
+        let paths = stmt
+            .query_map([cutoff], |r| r.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        n += paths.len();
+        for path in paths.iter().flatten() {
+            unlink_artifact(path);
+        }
+        if paths.len() < 128 || expired() {
+            return Ok(n);
+        }
+    }
+}
+
+pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
+    prune_until(db, days, budget, None)
+}
+// Every table still gets one batch after the deadline, so short passes always progress.
+fn prune_until(
+    db: &mut Connection,
+    days: u32,
+    budget: u64,
+    deadline: Option<Instant>,
+) -> Result<usize> {
+    let expired = || deadline.is_some_and(|at| Instant::now() >= at);
+    let cutoff = Utc::now().timestamp() - i64::from(days.max(1)) * 86400;
+    let mut n = 0;
+    db.execute(
         "DELETE FROM probe_budget WHERE day < date('now','-2 days')",
         [],
     )?;
-    for table in [
-        "audits",
-        "evidence",
-        "live_baselines",
-        "control_actions",
-        "artifacts",
+    db.execute("DELETE FROM breaker_signals WHERE updated_at<?", [cutoff])?;
+    db.execute_batch("DELETE FROM telegram_replies WHERE id IN (SELECT id FROM telegram_replies WHERE state IN ('sent','failed') AND created_at<unixepoch()-604800 LIMIT 128);
+    DELETE FROM telegram_commands WHERE rowid IN (SELECT rowid FROM telegram_commands WHERE state NOT IN ('active','refresh') AND created_at<unixepoch()-2592000 LIMIT 128);")?;
+    let protected = "NOT EXISTS(SELECT 1 FROM notification_outbox WHERE incident_id=incidents.id AND delivery_state NOT IN ('failed','cancelled','sent'))";
+    let recovered = format!("state='recovered' AND unixepoch(updated_at)<unixepoch()-60 AND {protected}");
+    let delivered = "delivery_state IN ('failed','cancelled','sent') AND NOT EXISTS(SELECT 1 FROM notification_outbox n WHERE n.incident_id=notification_outbox.incident_id AND n.delivery_state NOT IN ('failed','cancelled','sent'))";
+    // Disk pressure must not erase the rows that back the 30 minute alert cooldown.
+    let cooled = format!("{delivered} AND coalesce(sent_at,created_at)<unixepoch()-1800");
+    n += prune_artifacts(db, cutoff, expired)?;
+    for (table, condition, age) in [
+        (
+            "probe_runs",
+            "id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM telegram_commands WHERE state='active' AND run_id IS NOT NULL) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",
+            "unixepoch(ts)",
+        ),
+        ("health_snapshots", "audit_id IS NULL", "unixepoch(ts)"),
+        ("audits", "1", "unixepoch(ts)"),
+        ("evidence", "1", "unixepoch(ts)"),
+        ("live_baselines", "1", "unixepoch(ts)"),
+        ("control_actions", "1", "unixepoch(ts)"),
+        (
+            "notification_outbox",
+            delivered,
+            "coalesce(sent_at,created_at)",
+        ),
+        ("incidents", recovered.as_str(), "unixepoch(updated_at)"),
     ] {
-        n += tx.execute(
-            &format!("DELETE FROM {table} WHERE unixepoch(ts)<?"),
-            [cutoff],
-        )?;
-    }
-    n += tx.execute(
-        "DELETE FROM incidents WHERE state='recovered' AND unixepoch(updated_at)<?",
-        [cutoff],
-    )?;
-    n += tx.execute("DELETE FROM notification_outbox WHERE sent_at<?", [cutoff])?;
-    loop {
-        let used = used_bytes(&tx)?;
-        if used <= budget {
-            break;
+        let sql = format!(
+            "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {condition} AND {age}<? LIMIT 128)"
+        );
+        loop {
+            let count = db.execute(&sql, [cutoff])?;
+            n += count;
+            if count < 128 || expired() {
+                break;
+            }
         }
+    }
+    let mut used = used_bytes(db)?;
+    // Free an extra tenth so steady writes do not trigger retention on every batch.
+    let target = if used > budget {
+        budget - budget / 10
+    } else {
+        budget
+    };
+    while used > target {
         let mut removed = 0;
         for (table, filter, order) in [
+            ("quota_samples", "1", "ts"),
+            ("control_actions", "1", "ts"),
             ("audits", "1", "ts"),
             ("evidence", "1", "ts"),
             (
                 "probe_runs",
-                "id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",
+                "id NOT IN (SELECT id FROM scheduled_jobs) AND id NOT IN (SELECT run_id FROM telegram_commands WHERE state='active' AND run_id IS NOT NULL) AND id NOT IN (SELECT run_id FROM channel_breakers WHERE run_id IS NOT NULL)",
                 "ts",
             ),
-            ("notification_outbox", "sent_at IS NOT NULL", "created_at"),
-            // Keep the lifecycle available while a claimed send finishes (60 s lease).
-            (
-                "incidents",
-                "state='recovered' AND unixepoch(updated_at)<unixepoch()-60",
-                "updated_at",
-            ),
-            ("live_baselines", "1", "ts"),
+            ("notification_outbox", cooled.as_str(), "created_at"),
+            ("incidents", recovered.as_str(), "updated_at"),
         ] {
-            removed=tx.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {filter} ORDER BY {order} LIMIT ?)"),[((used-budget)/4096+1).min(512)])?;
+            removed=db.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {filter} ORDER BY {order} LIMIT ?)"),[((used-target)/4096+1).min(128)])?;
             if removed > 0 {
                 break;
             }
@@ -767,9 +961,12 @@ pub fn prune(db: &mut Connection, days: u32, budget: u64) -> Result<usize> {
             break;
         }
         n += removed;
+        if expired() {
+            break;
+        }
+        used = used_bytes(db)?;
     }
-    tx.commit()?;
-    db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    db.execute_batch("PRAGMA incremental_vacuum(128); PRAGMA wal_checkpoint(PASSIVE);")?;
     Ok(n)
 }
 
@@ -807,6 +1004,7 @@ mod tests {
             ("mmap_size", 0),
             ("busy_timeout", 3000),
             ("wal_autocheckpoint", 512),
+            ("journal_size_limit", 67108864),
             ("foreign_keys", 1),
         ] {
             assert_eq!(
@@ -869,6 +1067,63 @@ mod tests {
     }
 
     #[test]
+    fn prune_unlinks_only_expired_artifacts_inside_the_archive() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        init(&mut db, &config::parse_config("{}")?)?;
+        std::fs::create_dir_all("data/artifacts")?;
+        let dir = tempfile::tempdir_in("data/artifacts")?;
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        for (ts, file, path) in [
+            ("2000-01-01", "old", format!("{name}/old")),
+            ("2000-01-01", "escape", format!("{name}/../{name}/escape")),
+            (config::now().as_str(), "new", format!("{name}/new")),
+        ] {
+            std::fs::write(dir.path().join(file), "x")?;
+            db.execute(
+                "INSERT INTO artifacts(ts,path) VALUES(?,?)",
+                params![ts, format!("data/artifacts/{path}")],
+            )?;
+        }
+        assert_eq!(prune(&mut db, 7, u64::MAX)?, 2);
+        for (file, kept) in [("old", false), ("escape", true), ("new", true)] {
+            assert_eq!(dir.path().join(file).exists(), kept, "{file}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn response_id_is_stored_and_backfilled() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let cfg = config::parse_config("{}")?;
+        init(&mut db, &cfg)?;
+        let mut r = record();
+        r.response_id = Some("resp_live".into());
+        persist(&db, &cfg, &mut r)?;
+        let legacy = tempfile::tempdir()?;
+        std::fs::write(
+            legacy.path().join("audit.jsonl"),
+            r#"{"ts":"2026-01-01","responseId":"resp_legacy"}"#,
+        )?;
+        assert_eq!(migrate(&mut db, legacy.path())?, 1);
+        let ids = |db: &Connection| {
+            values(
+                db,
+                "SELECT json_quote(response_id) FROM audits ORDER BY id",
+                [],
+            )
+        };
+        assert_eq!(ids(&db)?, [json!("resp_live"), json!("resp_legacy")]);
+        db.execute_batch(
+            "DROP TRIGGER audits_fill_response_id; DROP INDEX audit_response_pair; ALTER TABLE audits DROP COLUMN response_id;",
+        )?;
+        for _ in 0..2 {
+            init(&mut db, &cfg)?;
+            assert_eq!(ids(&db)?, [json!("resp_live"), json!("resp_legacy")]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn low_and_transient_medium_and_duplicate_front_do_not_spam_outbox() {
         let mut db = Connection::open_in_memory().unwrap();
         let mut cfg = config::parse_config(
@@ -879,13 +1134,19 @@ mod tests {
         init(&mut db, &cfg).unwrap();
 
         let outbox_count = |db: &Connection| -> usize {
-            db.query_row("SELECT count(*) FROM notification_outbox", [], |r| r.get(0))
-                .unwrap()
+            db.query_row(
+                "SELECT count(*) FROM notification_outbox WHERE delivery_state!='cancelled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
         };
 
         let clean = Performance::from([(AlertType::TpsAnomalySlow, false)]);
         let observe = |r: &Audit| {
-            incidents(&db, &cfg, r, "gpt-6.3-astra", Observation::Passive(&clean)).unwrap()
+            incidents(
+                &db, &cfg, r, "gpt-6.3-astra", Observation::Passive(&clean), None,
+            ).unwrap()
         };
         // 1. Low incident + recovery -> 0 outbox rows
         let mut low = record();
@@ -920,12 +1181,14 @@ mod tests {
 
         // 3. Downstream channel audit suppresses duplicate front notification within 5s
         let mut ch = record();
+        ch.response_id = Some("same".into());
         ch.source = AuditSource::Channel;
         ch.channel_slug = Some("magpie-codex".into());
         ch.returned_model = Some("gpt-6-luna".into());
         persist(&db, &cfg, &mut ch).unwrap();
         assert_eq!(outbox_count(&db), 1);
         let mut front = record();
+        front.response_id = Some("same".into());
         front.source = AuditSource::Front;
         front.returned_model = Some("gpt-6-luna".into());
         persist(&db, &cfg, &mut front).unwrap();
@@ -1227,6 +1490,41 @@ mod tests {
             ))?,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_and_link_index() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE notification_outbox(id INTEGER PRIMARY KEY,destination TEXT,dedup_key TEXT,created_at INTEGER,next_attempt INTEGER,attempts INTEGER DEFAULT 0,sent_at INTEGER,payload TEXT);
+        INSERT INTO notification_outbox(destination,created_at,next_attempt,sent_at,payload) VALUES('telegram',100,100,101,'{}'),('webhook',200,1100,NULL,'{\"severity\":\"medium\"}');")?;
+        let cfg = config::parse_config("{}")?;
+        init(&mut db, &cfg)?;
+        init(&mut db, &cfg)?;
+        assert_eq!(db.query_row("SELECT group_concat(delivery_state,',') FROM (SELECT delivery_state FROM notification_outbox ORDER BY id)",[],|r|r.get::<_,String>(0))?,"sent,merging");
+        let plan=db.query_row("EXPLAIN QUERY PLAN SELECT audit_id FROM audit_links WHERE response_id='r' AND model='m' AND rule='t' AND source='channel' AND at_ms BETWEEN 1 AND 5000 AND peer IS NULL",[],|r|r.get::<_,String>(3))?;
+        assert!(plan.contains("link_match"));
+        Ok(())
+    }
+    #[test]
+    fn availability_counts_current_and_ignores_input() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let cfg = config::parse_config("{}")?;
+        init(&mut db, &cfg)?;
+        for status in [
+            200, 200, 200, 200, 200, 200, 200, 200, 200, 500, 429, 400, 400,
+        ] {
+            db.execute("INSERT INTO audits(ts,source,model,status,completed,error_schema,payload) VALUES('now','front','m',?,1,CASE WHEN ?>=400 THEN 'bad' END,'{}')",[status,status])?;
+        }
+        let mut r = record();
+        r.status = 500;
+        r.error_schema = Some("bad".into());
+        reliability(&db, &mut r, "m")?;
+        assert!(r.alerts.is_empty());
+        db.execute("DELETE FROM audits WHERE id=1", [])?;
+        reliability(&db, &mut r, "m")?;
+        assert!(r.alerts[0].message.contains("11 次有效请求失败 3 次"));
+        assert!(r.alerts[0].message.contains("限流 1 次"));
         Ok(())
     }
 }

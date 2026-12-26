@@ -124,7 +124,21 @@ pub struct Audit {
     pub channel_slug: Option<String>,
     pub completed: bool,
     pub termination_reason: String,
+    #[serde(default)]
+    pub failure_class: String,
     pub parse_capped: bool,
+    #[serde(default)]
+    pub request_capped: bool,
+    #[serde(default)]
+    pub response_capped: bool,
+    #[serde(default)]
+    pub request_bytes: usize,
+    #[serde(default)]
+    pub request_metadata: String,
+    #[serde(default)]
+    pub protocol_terminal: bool,
+    #[serde(default)]
+    pub transport_end: String,
     pub ttft_any_ms: Option<u64>,
     pub ttft_visible_ms: Option<u64>,
     pub visible_text_bytes: usize,
@@ -337,6 +351,12 @@ pub struct Listener {
     pub bearer_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_bearer_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_bearer_token_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask_accounts: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -375,6 +395,7 @@ pub struct Notifications {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Telegram {
+    pub commands: crate::telegram::Settings,
     pub enabled: bool,
     pub bot_token_env: String,
     pub chat_id: serde_json::Value,

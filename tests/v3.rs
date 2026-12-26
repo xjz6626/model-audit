@@ -36,7 +36,7 @@ async fn start(up: &str, separate: bool, notify: bool) -> Server {
     fs::create_dir(&data).unwrap();
     let cfg = json!({
         "listenPort":0,"upstream":format!("{up}/front"),
-        "admin":{"enabled":true,"listenPort":0,"bearerToken":"local-test"},
+        "admin":{"enabled":true,"listenPort":0,"bearerToken":"local-test","readOnlyBearerToken":"reader"},
         "downstream":{"enabled":separate,"listenPort":0},
         "channels":[
             {"slug":"a","upstream":format!("{up}/a"),"free":true,"allowedAliases":["gpt-6-luna"]},
@@ -308,7 +308,30 @@ async fn telegram_webhook_dedup_and_retry() {
         .await
         .unwrap();
     };
+    // Each destination has its own worker, so only the order within a path is fixed.
+    let sent = |path: &str| {
+        list.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, body)| body.clone())
+            .collect::<Vec<_>>()
+    };
     wait(2).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !db
+            .query_row(
+                "SELECT delivery_state='retry' FROM notification_outbox WHERE destination='telegram'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM notification_outbox", [], |r| r
             .get::<_, usize>(0))
@@ -332,24 +355,22 @@ async fn telegram_webhook_dedup_and_retry() {
         .await
         .unwrap();
     assert!(result.status.success(), "{:?}", result.stderr);
-    {
-        let messages = list.lock().unwrap();
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[0].0, "/botfixture/sendMessage");
-        let body = &messages[0].1;
-        assert_eq!(body["chat_id"], "42");
-        assert_eq!(body["parse_mode"], "HTML");
-        assert!(body["text"].as_str().unwrap().contains("MODEL_MISMATCH"));
-        assert_eq!(messages[1].0, "/hook");
-        assert_eq!(messages[1].1["channelSlug"], "b");
-        assert_eq!(messages[2].1, *body);
-        assert!(
-            messages[3].1["text"]
-                .as_str()
-                .unwrap()
-                .contains("delivery test")
-        );
-    }
+    let telegram = sent("/botfixture/sendMessage");
+    assert_eq!(telegram.len(), 3);
+    let body = &telegram[0];
+    assert_eq!(body["chat_id"], "42");
+    assert_eq!(body["parse_mode"], "HTML");
+    assert!(body["text"].as_str().unwrap().contains("MODEL_MISMATCH"));
+    assert_eq!(telegram[1], *body);
+    assert!(
+        telegram[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("delivery test")
+    );
+    let hook = sent("/hook");
+    assert_eq!(hook.len(), 1);
+    assert_eq!(hook[0]["channelSlug"], "b");
     for clean in 1..=3 {
         ask(&s.url, "/u/b/match").await.bytes().await.unwrap();
         s.wait(3 + clean).await;
@@ -361,11 +382,13 @@ async fn telegram_webhook_dedup_and_retry() {
         );
     }
     wait(6).await;
-    let messages = list.lock().unwrap();
-    assert_eq!(messages.len(), 6);
-    assert!(messages[4].1["text"].as_str().unwrap().contains("已恢复"));
-    assert_eq!(messages[5].1["severity"], "recovery");
-    assert_eq!(messages[5].1["incidentId"], messages[1].1["incidentId"]);
+    let telegram = sent("/botfixture/sendMessage");
+    assert_eq!(telegram.len(), 4);
+    assert!(telegram[3]["text"].as_str().unwrap().contains("已恢复"));
+    let hook = sent("/hook");
+    assert_eq!(hook.len(), 2);
+    assert_eq!(hook[1]["severity"], "recovery");
+    assert_eq!(hook[1]["incidentId"], hook[0]["incidentId"]);
 }
 
 #[tokio::test]
@@ -495,6 +518,24 @@ async fn quota_5h_7d_alert_and_recovery_end_to_end() {
     assert_eq!(q["enabled"], true);
     assert_eq!(q["items"].as_array().unwrap().len(), 2);
     assert_eq!(delivered.lock().unwrap().len(), 0);
+
+    let items = q["items"].as_array().unwrap();
+    let id = &items.iter().find(|w| w["windowKind"] == "5h").unwrap()["id"];
+    let path = format!("quotas/{id}/silence");
+    s.api(&path, Some(json!({"minutes":60}))).await;
+    let muted = s.api("quotas", None).await;
+    for window in muted["items"].as_array().unwrap() {
+        assert_eq!(window["silentUntil"].is_number(), window["id"] == *id);
+    }
+    s.api(&path, Some(json!({"minutes":0}))).await;
+    let active = s.api("quotas", None).await;
+    assert!(
+        active["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["silentUntil"].is_null())
+    );
 
     // 5h hits 92% -> 1 Chinese Telegram alert
     *state.lock().unwrap() = (92.0, 25.0);
@@ -668,4 +709,81 @@ async fn incident_priority_filters_and_audit_layers() {
     assert_eq!(rows[0]["source"], "channel");
     assert_eq!(rows[0]["responseId"], "resp_boundary");
     assert_eq!(rows.as_array().unwrap().len(), 100);
+}
+
+#[tokio::test]
+async fn large_sse_history_read_only_and_online_backup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let input = format!(
+        r#"{{"input":"{}","model":"gpt-6.3-astra","reasoning":{{"effort":"high"}}}}"#,
+        "secret-text".repeat(100000)
+    );
+    let expected = input.clone();
+    let app=Router::new().fallback(move |req:Request|{let expected=expected.clone();async move{
+        let bytes=axum::body::to_bytes(req.into_body(),2_000_000).await.unwrap();assert_eq!(&bytes[..],expected.as_bytes());
+        ([("Content-Type","text/event-stream")],"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp1\",\"status\":\"completed\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"output_tokens\":42}}}\n\n")
+    }});
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let s = start(&url, true, false).await;
+    let raw = client()
+        .post(format!("{}/v1/responses", s.url))
+        .body(input)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(raw.contains("response.completed"));
+    s.wait(1).await;
+    let rows = s
+        .api(
+            "audits?channel=front&source=front&status=200&model=astra&reason=completed&limit=1",
+            None,
+        )
+        .await;
+    let row = &rows[0];
+    assert_eq!(row["outputTokens"], 42);
+    assert_eq!(row["requestedEffort"], "high");
+    assert_eq!(row["protocolTerminal"], true);
+    assert_eq!(row["parseCapped"], false);
+    assert!(!rows.to_string().contains("secret-text"));
+    assert_eq!(s.api("audits?before=1", None).await, json!([]));
+    assert_eq!(s.api("metrics", None).await["writer"]["largeRequests"], 1);
+    let root = client().get(&s.admin).send().await.unwrap();
+    assert_eq!(root.headers()["x-frame-options"], "DENY");
+    assert!(root.headers().contains_key("content-security-policy"));
+    let reader = client()
+        .get(format!("{}/api/v3/audits/1", s.admin))
+        .bearer_auth("reader")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reader.status(), 200);
+    assert_eq!(
+        client()
+            .post(format!("{}/api/v3/quotas/check", s.admin))
+            .bearer_auth("reader")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let backup = || {
+        Command::new(env!("CARGO_BIN_EXE_model-audit"))
+            .args(["backup", "online.db"])
+            .current_dir(s.root.path())
+            .output()
+            .unwrap()
+    };
+    assert!(backup().status.success());
+    assert!(!backup().status.success());
+    let db = Connection::open(s.root.path().join("online.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM audits", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
 }

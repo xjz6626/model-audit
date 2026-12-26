@@ -10,6 +10,7 @@ mod proxy;
 mod quota;
 mod scheduler;
 mod storage;
+mod telegram;
 mod types;
 mod verify_fpd;
 mod web;

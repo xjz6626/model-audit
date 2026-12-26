@@ -1,8 +1,8 @@
 'use strict'
 const $ = selector => document.querySelector(selector)
-const tabs = ['Overview','Channels','Trends','Alerts','Baselines','Probes','Gallery','Control']
+const tabs = ['Overview','Audits','Channels','Trends','Alerts','Baselines','Probes','Gallery','Control']
 const tabLabels = {
-  Overview:'总览', Channels:'渠道', Trends:'趋势', Alerts:'告警',
+  Overview:'总览', Audits:'审计明细', Channels:'渠道', Trends:'趋势', Alerts:'告警',
   Baselines:'基线', Probes:'探针', Gallery:'画廊', Control:'熔断控制'
 }
 const healthZh = {
@@ -64,7 +64,7 @@ const actionZh = {
 const probeStatusZh = {
   QUEUED:'排队中', RUNNING:'运行中', CANCELLING:'取消中', CANCELLED:'已取消',
   PASS:'通过', DEGRADED:'降级', FAIL:'失败', INCONCLUSIVE:'结论不明',
-  SKIPPED_BUDGET:'预算超限', ERROR:'执行出错'
+  SKIPPED_COOLDOWN:'冷却中', SKIPPED_BUDGET:'预算超限', ERROR:'执行出错'
 }
 const breakerStateZh = { Closed:'关闭（正常）', Open:'开启（熔断）', HalfOpen:'半开（探测中）' }
 const dimZh = { identity:'身份', reasoning:'推理', fidelity:'保真', billing:'计费', cache:'缓存', performance:'性能' }
@@ -100,20 +100,23 @@ function controlReason(reason) {
   return reason.replace(/^Probe FAIL /,'主动探针失败 ').replace(/^Sustained low health /,'健康分持续偏低 ')
     .replace(/^FamilyMismatch /,'模型系列不匹配 ').replace(/^TierMismatch /,'模型档位不匹配 ')
 }
+const network = e => {throw e instanceof TypeError ? Error('连接失败，请检查网络或服务状态。') : e}
 async function api(path, data) {
   const headers = {}
   if (token) headers.Authorization = 'Bearer '+token
   if (data) headers['Content-Type'] = 'application/json'
-  const res = await fetch('/api/v3/'+path, {method:data?'POST':'GET',headers,body:JSON.stringify(data)})
+  const res = await fetch('/api/v3/'+path, {method:data?'POST':'GET',headers,body:JSON.stringify(data)}).catch(network)
   if (res.status === 401) {
     $('form').hidden = false
     view.replaceChildren()
-    $('#recent-audits').hidden = $('#incident-filters').hidden = true
+    filters.hidden = $('#recent-audits').hidden = $('#incident-filters').hidden = true
     $('#audit-results').replaceChildren()
     throw Error('请输入有效的管理员令牌以加载审计数据。')
   }
+  if(res.status===403)throw Error('当前令牌无此权限，或请求来源与管理页面不一致。')
+  if(res.status===429)throw Error('操作过于频繁，请稍后重试。')
   if (!res.ok) throw Error((path==='quotas/check'?'配额检测失败，请检查 Magpie 服务及响应格式':'管理接口请求失败')+'（HTTP '+res.status+'）')
-  return res.json()
+  return res.json().catch(network)
 }
 
 function table(title, headings, rows, empty, buttons, headExtra, wrapCols = []) {
@@ -155,7 +158,7 @@ function quotaSection(quotas) {
   const title = quotas.enabled
     ? '5h / 7d 配额监控（≥'+quotas.thresholdPercent+'% 告警，≤'+quotas.recoverPercent+'% 或重置后低于告警线时恢复）'
     : '5h / 7d 配额监控'
-  const extra = quotas.enabled ? '<button data-quota-check="1">立即检测</button>' : ''
+  const extra = quotas.enabled && !readOnly ? '<button data-quota-check="1">立即检测</button>' : ''
   const empty = quotas.enabled
     ? '暂未获取到 5h / 7d 配额数据，点击「立即检测」或等待下一次轮询。'
     : '未启用 5h / 7d 配额监控（可在 config.json 中设置 quota.enabled = true 开启）。'
@@ -170,16 +173,21 @@ function quotaSection(quotas) {
         : '<span class="badge badge-ok">正常</span>'
     return [
       item.providerName + ' (' + item.channelSlug + ')',
-      item.account,
+      raw(esc(item.account)+'<br><span class="countdown">'+esc(({explicit:'指定配额池',model:'模型前缀映射',provider:'服务商映射'})[item.mapping])+'</span>'),
       windowZh[item.windowKind] || item.windowName,
       raw('<div class="quota-bar"><progress class="'+barCls+'" max="100" value="'+used.toFixed(1)+'"></progress><span>'+used.toFixed(1)+'%</span></div>'),
       rem.toFixed(1)+'%',
       item.stale ? time(item.resetsAt) : resetTime(item.resetsAt),
-      raw(badge),
-      time(item.updatedAt)
+      raw(badge+(item.silentUntil?'<br>静默至 '+esc(time(item.silentUntil*1000)):'')+
+        (readOnly?'':'<br><button data-silence="'+Number(item.id)+'" data-minutes="'+(item.silentUntil?0:60)+'">'+(item.silentUntil?'取消静默':'静默 1 小时')+'</button>')),
+      raw(esc(time(item.updatedAt))+'<br><span class="countdown">'+esc(item.ageSeconds)+' 秒前</span>'),
+      raw((item.forecast?'预计 '+esc(time(item.forecast.exhaustAt*1000))+' 耗尽（'+(item.forecast.confidence==='medium'?'中':'低')+'置信度）':'暂无可靠预测')+
+        (item.alternative?'<br>可考虑 '+esc(item.alternative.channel)+'（健康分 '+esc(item.alternative.score)+'）':''))
     ]
   })
-  return table(title, ['服务商 / 渠道','账号','窗口','已用比例','剩余','预计重置（本地时间）','状态','更新时间'], rows, empty, null, extra)
+  const poll=quotas.poll
+  const info=quotas.enabled?'<p class="poll">'+(poll?'最近成功 '+esc(time(poll.lastSuccess))+' · 连续失败 '+esc(poll.failures)+' 次 · 异常记录 '+esc(poll.badRows)+' 条 · 无匹配窗口 '+esc(poll.unmatched)+' 个账号':'等待首次轮询')+'</p>':''
+  return info+table(title, ['服务商 / 渠道','账号','窗口','已用比例','剩余','预计重置（本地时间）','状态','更新时间','用量趋势与建议'], rows, empty, null, extra)
 }
 
 const channelTable = channels => table('渠道健康状态',['渠道','最近模型','健康分','覆盖率','状态','请求数'],
@@ -222,16 +230,54 @@ function auditTable(audits) {
       responseId(a.responseId),a.status,a.ttftAnyMs,reasonZh[a.terminationReason]||a.terminationReason]),
     '暂无符合条件的请求。')
 }
+const filters=$('#history'), dialog=$('#detail')
+let readOnly=false, accessKnown=false, pages=[]
+for(const [field,dict] of [['rule',ruleZh],['reason',reasonZh]]){
+  for(const [code,name] of Object.entries(dict))filters.elements[field].add(new Option(name,code))
+}
+function historyPath(){
+  const q=new URLSearchParams({limit:'26'})
+  for(const [name,value] of new FormData(filters))if(value.trim()){
+    const v=value.trim()
+    q.set(name,['from','to'].includes(name)?new Date(v).toISOString():v)
+  }
+  if(pages.length)q.set('before',pages.at(-1))
+  return 'audits?'+q
+}
+function pager(rows){return '<div class="bar pager"><button data-page="prev" '+(pages.length?'':'disabled')+'>上一页</button>第 '+(pages.length+1)+' 页<button data-page="'+Number(rows[24]?.id)+'" '+(rows.length>25?'':'disabled')+'>下一页</button></div>'}
+const detailButton=(kind,id)=>'<button data-detail="'+kind+'/'+Number(id)+'">详情</button>'
+const progressText=progress=>Object.entries(progress||{}).map(([k,v])=>({tps:'生成速度',ttft:'首字延迟','r/o':'推理占输出','r/v':'推理占可见输出',thinking:'思考长度',reasoningTokens:'推理令牌',billing:'计费',cache:'缓存',gap50:'间隔中位数',gap95:'间隔 P95',size50:'分片中位数',size95:'分片 P95',burst:'突发比例',empty:'空增量'})[k]+' '+v.valid+'/'+v.required+'（'+v.percent+'%）').join(' · ')
+async function detail(path){
+  const r=await api(path),event=path.startsWith('incidents/')
+  const delivery={merging:'合并中',ready:'等待投递',claimed:'已领取',retry:'等待重试',sent:'已投递',failed:'终态失败',cancelled:'已取消'}
+  const end={...reasonZh,eof:'正常结束',empty:'空请求',complete:'提取成功',duplicate:'字段重复',invalid:'无效格式',field_limit:'字段过长',depth_limit:'嵌套过深',scan_limit:'超过扫描预算'}
+  const rows=[['渠道',fmtChannel(r.channelSlug)],['时间',time(r.ts)],['模型或账号',r.model||r.requestedModel]]
+  if(event){
+    rows.push(['规则',fmtRule(r.type)],['说明',r.message],['状态',stateZh[r.state]],['次数',r.occurrences])
+    for(const d of r.deliveries)rows.push([d.target+' · '+(d.phase==='alert'?'告警':'恢复'),delivery[d.state]+' · 尝试 '+d.attempts+' 次 · '+time((d.sentAt||d.createdAt)*1000)+(d.state==='merging'?' · 合并至 '+time(d.mergeUntil*1000):'')])
+    if(!r.deliveries.length)rows.push(['通知','无投递记录'])
+  }else{
+    rows.push(['返回模型',r.returnedModel],['推理强度',r.requestedEffort],['请求字节数',r.requestBytes],['元数据',end[r.requestMetadata]],['请求截断',yes(r.requestCapped)],['响应截断',yes(r.responseCapped)],['协议终态',yes(r.protocolTerminal)],['连接结束',end[r.transportEnd]],['审计结果',end[r.terminationReason]],['输出令牌',r.outputTokens],['错误归类',({input:'输入错误',rate_limit:'限流',upstream:'上游或连接异常',ok:'无'})[r.failureClass]],['关联审计',r.links.map(x=>fmtRule(x.rule)+(x.peer?' · #'+x.peer:' · 未配对')).join('，')||'无关联告警'],['当前基线预热',progressText(r.progress)||'暂无样本'])
+  }
+  dialog.querySelector('h2').textContent=(event?'告警':'请求')+'详情 #'+r.id
+  dialog.querySelector('dl').innerHTML=rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')
+  dialog.showModal()
+}
+const yes=v=>v==null?'未知':v?'是':'否'
+$('#close-detail').onclick=()=>dialog.close()
+filters.onsubmit=e=>{e.preventDefault();pages=[];load()}
+filters.onreset=()=>{pages=[];setTimeout(load,0)}
 
-async function refresh() {
+async function render() {
   const id = ++generation
   const tab = tabs.find(t=>t===location.hash.slice(1))||tabs[0]
+  if(!accessKnown){readOnly=(await api('access')).readOnly;accessKnown=true}
+  filters.hidden=tab!=='Audits'
   $('h1').textContent = tabLabels[tab]
   $('nav').innerHTML = tabs.map(t=>'<a href="#'+t+'" '+(tab===t?'aria-current="page"':'')+'>'+tabLabels[t]+'</a>').join('')
   select.hidden = tab!=='Trends'
   incidentFilters.hidden = tab!=='Alerts' || !$('form').hidden
   recentAudits.hidden = tab!=='Overview' || !$('form').hidden
-  view.onclick=null
   if(tab==='Probes'||tab==='Gallery'){
     await activeTab(tab,id)
     return
@@ -260,6 +306,9 @@ async function refresh() {
     html=chart('健康分趋势',scores,'score',100)+chart('首字延迟 TTFT (ms)',audits,'ttftAnyMs')+chart('生成速度 TPS (tokens/s)',audits,'tps')
     const dims=['identity','reasoning','fidelity','billing','cache','performance']
     html+=table('各维度评分',['时间',...dims.map(k=>dimZh[k])],scores.slice(0,20).map(s=>[time(s.ts),...dims.map(k=>s.dimensions[k])]),'暂无评分记录。')
+  } else if(tab==='Audits'){
+    const rows=await api(historyPath())
+    html=table('请求记录',['时间','渠道','请求模型','返回模型','HTTP','推理强度','结果'],rows.slice(0,25).map(a=>[time(a.ts),fmtChannel(a.channelSlug||a.source),a.requestedModel,a.returnedModel,a.status,a.requestedEffort,reasonZh[a.terminationReason]||'未知']),'没有匹配的请求。',i=>detailButton('audits',rows[i].id))+pager(rows)
   } else if (tab==='Alerts') {
     const [incidents,channels]=await Promise.all([api('incidents?'+filterQuery(incidentFilters)),api('channels')])
     if(id!==generation)return
@@ -280,14 +329,15 @@ async function refresh() {
         stateZh[a.state]||a.state
       ]),
       '暂无告警事件。',
-      i=>incidents[i].acked?'已确认':incidents[i].state==='open'?action('确认',i):'—',
+      i=>detailButton('incidents',incidents[i].id)+' '+(incidents[i].acked?'已确认':!readOnly&&incidents[i].state==='open'?action('确认',i):''),
       null,
       [5]
     )
+    html+='<p>确认后停止重复提醒，并取消尚未领取的合并通知。已领取的投递不受影响。</p>'
     perform=i=>api('incidents/'+incidents[i].id+'/ack',{})
   } else if (tab==='Baselines') {
     const {live,golden}=await api('baselines')
-    html=table('实时滑动窗口',['分组桶','样本数','中位 TPS','中位 TTFT (ms)'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft]),'等待符合基线条件的完成样本。',i=>action('冻结基线',i))
+    html=table('实时滑动窗口',['分组桶','样本数','中位 TPS','中位 TTFT (ms)','各指标预热'],live.map(b=>[bucket(b.bucket),b.samples,b.metrics.tps?.toFixed(1),b.metrics.ttft,progressText(b.progress)]),'等待正常且无告警的完成样本。',i=>action('冻结基线',i),null,[4])
     html+=table('黄金基线版本',['分组桶','版本','冻结时间'],golden.map(g=>[bucket(g.bucket),g.version,time(g.ts)]),'冻结一个实时窗口即可创建首个黄金基线版本。',i=>golden[i].active?'生效中':action('激活',live.length+i))
     perform=i=>i<live.length?api('baselines/freeze',{bucket:live[i].bucket}):api('baselines/'+golden[i-live.length].id+'/activate',{})
   } else if (tab==='Control') {
@@ -318,10 +368,23 @@ async function refresh() {
     }
   }
   if(id!==generation)return
+  const y=scrollY,positions=[...view.querySelectorAll('section')].map(el=>el.scrollLeft)
   view.innerHTML=html
+  view.querySelectorAll('section').forEach((el,i)=>{el.scrollLeft=positions[i]||0})
+  if(readOnly)view.querySelectorAll('[data-index]').forEach(b=>b.disabled=true)
+  scrollTo(0,y)
+  const shown=pages
   view.onclick=async e=>{
     if(e.target.closest('.attention a[href="#Alerts"]')){
       incidentFilters.reset()
+      return
+    }
+    const {detail:target,page,silence,minutes}=e.target.dataset
+    if(target)return detail(target).catch(fail)
+    if(page){pages=page==='prev'?shown.slice(0,-1):[...shown,page];return load()}
+    if(silence){
+      controlling=true;e.target.disabled=true
+      try{await api('quotas/'+silence+'/silence',{minutes:Number(minutes)});await refresh()}catch(err){fail(err)}finally{controlling=false;e.target.disabled=false}
       return
     }
     if(e.target.dataset.quotaCheck){
@@ -341,31 +404,42 @@ async function refresh() {
 }
 function synced(){
   $('#error').textContent=''
-  $('#sync').textContent='已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
+  $('#sync').textContent=(readOnly?'只读 · ':'')+'已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
   $('form').hidden=true
 }
-function fail(e){$('#error').textContent=e instanceof TypeError?'连接失败，请检查网络或服务状态。':e.message;$('#sync').textContent='同步失败'}
+function fail(e){$('#error').textContent=e instanceof TypeError?'页面渲染失败：'+e.message:e.message;$('#sync').textContent='同步失败'}
 const load=()=>refresh().catch(fail)
-$('form').onsubmit=e=>{e.preventDefault();token=$('input').value;$('input').value='';load()}
+$('form').onsubmit=e=>{e.preventDefault();accessKnown=false;token=$('input').value;$('input').value='';load()}
 for(const form of [incidentFilters,auditFilters]) {
   form.onsubmit=e=>{e.preventDefault();load()}
   form.onchange=e=>{if(e.target.matches('select,[type=checkbox]'))load()}
   form.onreset=()=>{if(!form.hidden)setTimeout(load,0)}
 }
 $('#refresh').onclick=select.onchange=window.onhashchange=load
-setInterval(()=>{
-  if(document.hidden || controlling || !$('form').hidden)return
+
+let timer, inFlight=0, running=false
+const schedule=()=>{clearTimeout(timer);timer=setTimeout(poll,running&&location.hash==='#Probes'?2000:15000)}
+const track=work=>async(...args)=>{
+  inFlight++
+  try{return await work(...args)}finally{inFlight--;schedule()}
+}
+const refresh=track(render), queue=track(renderQueue)
+function poll(){
+  const focus=document.activeElement
+  const typing=focus?.type==='text'&&[filters,incidentFilters,auditFilters].some(form=>form.contains(focus))
+  if(inFlight||document.hidden||controlling||dialog.open||typing||!$('form').hidden)return schedule()
   if(location.hash==='#Probes')queue(generation).catch(fail)
   else if(location.hash!=='#Gallery')load()
-},15000)
-setInterval(()=>{if(!document.hidden&&location.hash==='#Probes'&&$('form').hidden)queue(generation).catch(fail)},2000)
+  else schedule()
+}
 
-let selectedRun, estimateVersion=0, galleryVersion=0
+let selectedRun, estimateVersion=0, galleryVersion=0, queueVersion=0
 const input=name=>view.querySelector('[name="'+name+'"]')
 const active=r=>['QUEUED','RUNNING','CANCELLING'].includes(r.status)
 async function activeTab(tab,id){
   const channels=await api('channels')
   if(id!==generation)return
+  view.onclick=null
   view.replaceChildren($('#'+tab.toLowerCase()+'-template').content.cloneNode(true))
   for(const c of channels)input('channel').add(new Option(fmtChannel(c.slug),c.slug))
   if(tab==='Probes'){
@@ -391,7 +465,7 @@ async function activeTab(tab,id){
         (['pelican','suite'].includes(body.probe)?(body.seed?' · 变体种子 SVG':' · 标准题 SVG'):'')
       $('#run').disabled=false
     }
-    view.querySelector('.controls').oninput=()=>estimate().catch(fail)
+    if(!readOnly)view.querySelector('.controls').oninput=()=>estimate().catch(fail)
     $('#run').onclick=async e=>{
       e.target.disabled=true
       try{
@@ -399,7 +473,7 @@ async function activeTab(tab,id){
         await queue(id)
       }catch(err){fail(err)}finally{e.target.disabled=false}
     }
-    await Promise.all([estimate(),queue(id)])
+    if(readOnly){$('#run').disabled=true;await queue(id)}else await Promise.all([estimate(),queue(id)])
   }else{
     $('h1').textContent='鹈鹕 SVG 画廊'
     $('#filter').onclick=()=>gallery(id).catch(fail)
@@ -408,13 +482,15 @@ async function activeTab(tab,id){
   }
   if(id===generation)synced()
 }
-async function queue(id){
+async function renderQueue(id){
   if(!$('#queue'))return
+  const version=++queueVersion
   const runs=await api('probes')
-  if(id!==generation)return
+  if(id!==generation||version!==queueVersion)return
+  running=runs.some(active)
   $('#queue').innerHTML=table('队列与近期运行',['任务 ID','开始时间','探针','渠道','模型','种子','状态','评分','费用'],
     runs.map(r=>[r.runId,time(r.ts),r.probe,fmtChannel(r.channel),r.model,r.seedText,probeStatusZh[r.status]||r.status,r.score,r.cost==null?'—':'$'+r.cost.toFixed(4)]),
-    '暂无运行记录，请在上方选择探针与渠道发起测试。',i=>action('查看',i)+(active(runs[i])?' '+action('取消',i+runs.length):''))
+    '暂无运行记录，请在上方选择探针与渠道发起测试。',i=>action('查看',i)+(!readOnly&&active(runs[i])?' '+action('取消',i+runs.length):''))
   $('#queue').onclick=async e=>{
     const i=Number(e.target.dataset.index)
     if(!Number.isInteger(i))return
@@ -425,7 +501,7 @@ async function queue(id){
     }catch(err){fail(err)}
   }
   if(selectedRun)await inspect(id,selectedRun)
-  if(id===generation)$('#sync').textContent='已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
+  if(id===generation)$('#sync').textContent=(readOnly?'只读 · ':'')+'已同步 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
 }
 async function inspect(id,run){
   const data=await api('probes/'+run)
@@ -450,22 +526,35 @@ async function gallery(id){
   grid.innerHTML=rows.map(r=>'<article><div class="bar"><strong>'+esc(fmtChannel(r.channel))+'</strong><b>'+esc(r.score)+'/100</b></div>'+
     esc(r.model)+' · '+esc(time(r.ts))+'<br>种子 '+esc(r.seed)+' · 任务 #'+esc(r.runId)+
     '<img loading="lazy" alt="净化后的鹈鹕 SVG 预览">'+Object.entries(caps).map(([name,max])=>
-      '<div class="metric">'+esc(pelicanZh[name]||name)+'<progress max="'+max+'" value="'+esc(r.breakdown[name])+'"></progress>'+esc(r.breakdown[name])+'/'+max+'</div>').join('')+'</article>').join('')||
+      '<div class="metric">'+esc(pelicanZh[name]||name)+'<progress max="'+max+'" value="'+esc(r.breakdown?.[name]??0)+'"></progress>'+esc(r.breakdown?.[name]??0)+'/'+max+'</div>').join('')+'</article>').join('')||
     '<section><h2>暂无匹配的 SVG 样本</h2><p>请先运行 pelican 探针以生成对比样本。</p></section>'
   const images=grid.querySelectorAll('img')
-  for(const [i,row] of rows.entries()){
-    const src='/api/v3/artifacts/'+row.artifactId+'/preview'
-    const img=images[i]
-    if(!token){img.src=src;continue}
-    const res=await fetch(src,{headers:{Authorization:'Bearer '+token}})
-    if(!res.ok)throw Error('预览加载失败 HTTP '+res.status)
-    const blob=await res.blob()
-    if(id!==generation||version!==galleryVersion)return
-    img.loading='eager'
-    const url=URL.createObjectURL(blob)
-    img.onload=img.onerror=()=>URL.revokeObjectURL(url)
-    img.src=url
+  const stale=()=>id!==generation||version!==galleryVersion
+  const jobs=rows.entries()
+  const worker=async()=>{
+    for(const [i,row] of jobs){
+      const src='/api/v3/artifacts/'+row.artifactId+'/preview'
+      const img=images[i]
+      if(!token){img.src=src;continue}
+      try{
+        const res=await fetch(src,{headers:{Authorization:'Bearer '+token}}).catch(network)
+        if(!res.ok)throw Error('HTTP '+res.status)
+        const blob=await res.blob().catch(network)
+        if(stale())return
+        img.loading='eager'
+        const url=URL.createObjectURL(blob)
+        img.onload=img.onerror=()=>URL.revokeObjectURL(url)
+        img.src=url
+      }catch(err){
+        if(stale())return
+        const note=document.createElement('p')
+        note.textContent='预览加载失败：'+err.message
+        img.replaceWith(note)
+      }
+    }
   }
+  await Promise.all(Array.from({length:4},worker))
+  if(stale())return
   synced()
 }
 load()

@@ -185,14 +185,30 @@ pub fn parse_config(raw: &str) -> Result<ServerConfig> {
             "invalid breaker settings"
         );
     }
+    if config.admin.enabled {
+        let a = &config.admin;
+        let local = a.listen_host == "localhost"
+            || a.listen_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        let token = match &a.bearer_token_env {
+            Some(name) => env::var(name).ok(),
+            None => a.bearer_token.clone(),
+        };
+        ensure!(
+            local || token.is_some_and(|t| !t.trim().is_empty()),
+            "非回环管理地址必须配置非空管理员令牌"
+        );
+    }
+    crate::telegram::validate(&config)?;
     crate::scheduler::validate(&config)?;
     crate::quota::validate(&config)?;
     Ok(config)
 }
 
 // A v2 upstream URL can carry userinfo or a query. Never publish these in health or reports.
-pub fn public_upstream(cfg: &ServerConfig) -> String {
-    let url = reqwest::Url::parse(&cfg.upstream).unwrap();
+pub fn public_upstream(upstream: &str) -> String {
+    let url = reqwest::Url::parse(upstream).unwrap();
     format!(
         "{}{}",
         url.origin().ascii_serialization(),
@@ -243,6 +259,9 @@ pub fn api_key() -> Result<String> {
 pub fn redact(input: &str, key: &str) -> String {
     static SECRET: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?-u:\bsk-[A-Za-z0-9_-]{16,}\b)").unwrap());
+    // Bot API URLs put the token directly after "bot", where the digits have no word boundary.
+    static TELEGRAM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?-u:\b(bot)?\d{6,}:[A-Za-z0-9_-]{30,})").unwrap());
     let mut text = input.to_owned();
     if key.len() >= 8 {
         let escaped = serde_json::to_string(key).unwrap();
@@ -250,6 +269,7 @@ pub fn redact(input: &str, key: &str) -> String {
             .replace(&escaped[1..escaped.len() - 1], "[REDACTED]")
             .replace(key, "[REDACTED]");
     }
+    let text = TELEGRAM.replace_all(&text, "${1}[REDACTED]");
     SECRET.replace_all(&text, "sk-[REDACTED]").into_owned()
 }
 
@@ -477,7 +497,27 @@ mod tests {
             redact(&format!("sk-{}", "X".repeat(18)), ""),
             "sk-[REDACTED]"
         );
+        let token = format!("123456789:{}", "aB_-9".repeat(7));
+        assert_eq!(
+            redact(&format!("token {token}, /bot{token}/getMe"), ""),
+            "token [REDACTED], /bot[REDACTED]/getMe"
+        );
+        assert_eq!(redact("123456789:short", ""), "123456789:short");
     }
+}
+
+#[test]
+fn non_loopback_admin_requires_resolved_token() {
+    let parse = |admin: Value| parse_config(&json!({"admin":admin}).to_string());
+    for admin in [
+        json!({"listenHost":"0.0.0.0"}),
+        json!({"listenHost":"0.0.0.0","bearerToken":" "}),
+        json!({"listenHost":"0.0.0.0","bearerTokenEnv":"MODEL_AUDIT_TEST_UNSET"}),
+    ] {
+        assert!(parse(admin).is_err());
+    }
+    assert!(parse(json!({"listenHost":"0.0.0.0","bearerToken":"secret"})).is_ok());
+    assert!(parse(json!({"listenHost":"0.0.0.0","bearerTokenEnv":"PATH"})).is_ok());
 }
 
 #[test]
@@ -512,7 +552,7 @@ fn v2_private_upstream_fields_are_not_published() {
     let cfg =
         parse_config(r#"{"upstream":"https://user:private@example.org/base/?api_key=private"}"#)
             .unwrap();
-    assert_eq!(public_upstream(&cfg), "https://example.org/base");
+    assert_eq!(public_upstream(&cfg.upstream), "https://example.org/base");
 }
 
 #[test]

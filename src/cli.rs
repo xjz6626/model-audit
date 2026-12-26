@@ -21,6 +21,10 @@ enum Command {
     /// Start the HTTP proxy
     Serve,
     Doctor,
+    /// Create a consistent SQLite online backup without overwriting an existing file.
+    Backup {
+        path: PathBuf,
+    },
     /// Inspect or restore New API channels.
     Breaker {
         #[command(subcommand)]
@@ -203,12 +207,42 @@ fn print_verify(r: VerifyRecord) {
     }
 }
 
+fn backup(path: &std::path::Path) -> Result<()> {
+    let src = rusqlite::Connection::open_with_flags(
+        storage::DB,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    {
+        let mut target = rusqlite::Connection::open(temp.path())?;
+        rusqlite::backup::Backup::new(&src, &mut target)?.run_to_completion(
+            128,
+            std::time::Duration::from_millis(10),
+            None,
+        )?;
+        let check: String = target.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        anyhow::ensure!(check == "ok", "备份校验失败：{check}");
+    }
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    write_stdout(&format!(
+        "SQLite backup ok | {} bytes",
+        std::fs::metadata(path)?.len()
+    ))
+}
+
 pub async fn run() -> Result<()> {
     let cmd = Cli::parse().command.unwrap_or(Command::Serve);
+    if let Command::Backup { path } = &cmd {
+        return backup(path);
+    }
     let cfg = config::load()?;
     let mut db = storage::open()?;
-    storage::init(&mut db, &cfg)?;
+    if !matches!(cmd, Command::Doctor) || !db.table_exists(None, "audits")? {
+        storage::init(&mut db, &cfg)?;
+    }
     match cmd {
+        Command::Backup { .. } => unreachable!(),
         Command::Serve => {
             drop(db);
             proxy::serve(cfg).await?;
@@ -227,8 +261,8 @@ pub async fn run() -> Result<()> {
             let report = json!({
                 "channels":web::channels(&db,&cfg)?,
                 "metrics":web::metrics(&db,None)?,
-                "baselines":storage::baselines(&db)?,
-                "incidents":web::incidents(&db)?,
+                "baselines":storage::baselines(&db,cfg.anomaly.warmup_samples)?,
+                "incidents":web::incidents(&db,&cfg)?,
                 "quotas":crate::quota::list(&db,&cfg)?,
                 "audits":storage::values(&db,"SELECT payload FROM audits ORDER BY id DESC LIMIT ?",[limit.min(1000)])?,
                 "verify":reports
@@ -250,8 +284,56 @@ pub async fn run() -> Result<()> {
         Command::Doctor => {
             let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             anyhow::ensure!(check == "ok", "SQLite: {check}");
+            for table in [
+                "audits",
+                "quota_states",
+                "quota_poll",
+                "quota_samples",
+                "quota_deferred",
+                "audit_links",
+                "probe_meter",
+                "telegram_commands",
+                "telegram_replies",
+                "telegram_bot_state",
+            ] {
+                anyhow::ensure!(db.table_exists(None, table)?, "缺少表 {table}");
+            }
+            for index in [
+                "link_match",
+                "delivery_incident",
+                "delivery_active",
+                "quota_sample_time",
+                "tg_owner",
+                "tg_due",
+                "tg_active",
+            ] {
+                anyhow::ensure!(
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)",
+                        [index],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "缺少索引 {index}"
+                );
+            }
+            for col in ["incident_id", "delivery_state", "merge_until", "phase"] {
+                anyhow::ensure!(
+                    db.column_exists(None, "notification_outbox", col)?,
+                    "缺少通知字段 {col}"
+                );
+            }
+            let bytes = std::fs::metadata(storage::DB)?.len();
+            let wal = std::fs::metadata(format!("{}-wal", storage::DB)).map_or(0, |m| m.len());
+            let windows: i64 =
+                db.query_row("SELECT count(*) FROM quota_current", [], |r| r.get(0))?;
+            let failures: i64 = db.query_row(
+                "SELECT coalesce(max(failures),0) FROM quota_poll",
+                [],
+                |r| r.get(0),
+            )?;
             write_stdout(&format!(
-                "SQLite {check} | {} channels | admin={} | Telegram={} | quota={}",
+                "SQLite {check} | schema/index ok | db={bytes} WAL={wal} budget={} bytes | windows={windows} failures={failures} | {} channels | admin={} | Telegram={} | quota={}",
+                cfg.max_disk_bytes,
                 cfg.channels.len(),
                 cfg.admin.enabled,
                 cfg.notifications.telegram.enabled,
@@ -268,7 +350,7 @@ pub async fn run() -> Result<()> {
         Command::Baseline { command } => {
             let value = match command {
                 Baseline::Freeze { bucket } => storage::freeze(&mut db, &bucket)?,
-                Baseline::List => storage::baselines(&db)?,
+                Baseline::List => storage::baselines(&db, cfg.anomaly.warmup_samples)?,
                 Baseline::Diff { id, other } => storage::diff(&db, id, other)?,
                 Baseline::Activate { id } => storage::activate(&mut db, id)?,
             };

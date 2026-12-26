@@ -88,19 +88,22 @@ pub fn probe_finished(
     let model = q.target(cfg)?.model;
     let canonical = crate::identity::canonical(&model);
     // Count the final snapshot once, even when a suite emitted several grades.
-    let score: u8 = db.query_row(
-        "SELECT json_extract(payload,'$.score') FROM health_snapshots
+    let score = db
+        .query_row(
+            "SELECT json_extract(payload,'$.score') FROM health_snapshots
         WHERE channel_slug=? AND model=? ORDER BY id DESC LIMIT 1",
-        params![q.channel, canonical],
-        |r| r.get(0),
-    )?;
+            params![q.channel, canonical],
+            |r| r.get::<_, Option<f64>>(0),
+        )
+        .optional()?
+        .flatten();
     observe(
         db,
         &q.channel,
         id,
         &canonical,
         None,
-        score < cfg.breaker.health_trip_threshold,
+        score.is_some_and(|s| s < f64::from(cfg.breaker.health_trip_threshold)),
         false,
     )?;
     if status == "DEGRADED" {
@@ -280,11 +283,22 @@ fn channel<'a>(cfg: &'a ServerConfig, slug: &str) -> Result<&'a ChannelConfig> {
 fn intended(cfg: &ServerConfig, old: Settings) -> Settings {
     match cfg.breaker.action {
         Action::Demote => Settings {
-            priority: cfg.breaker.demote_priority,
+            priority: old.priority.min(cfg.breaker.demote_priority),
             ..old
         },
         Action::Disable => Settings { status: 2, ..old },
     }
+}
+
+// A half-open channel is still demoted or disabled, so it is no alternative.
+fn unavailable(db: &Connection, cfg: &ServerConfig) -> Result<HashSet<i64>> {
+    let ids = db
+        .prepare(
+            "SELECT new_api_channel_id FROM channel_breakers WHERE state<>'Closed' AND base_url=?",
+        )?
+        .query_map([&cfg.new_api.base_url], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 async fn evaluate(
@@ -301,12 +315,7 @@ async fn evaluate(
             && before.models.split(',').any(|m| !m.trim().is_empty()),
         "missing target routing metadata"
     );
-    let open = db
-        .prepare(
-            "SELECT new_api_channel_id FROM channel_breakers WHERE state='Open' AND base_url=?",
-        )?
-        .query_map([&cfg.new_api.base_url], |r| r.get(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let open = unavailable(db, cfg)?;
     let mut report = json!({"slug":c.slug,"reason":reason,"action":cfg.breaker.action,"original":before.settings,
         "intended":intended(cfg,before.settings),"dryRun":cfg.breaker.dry_run,"decision":"ALLOWED"});
     if let SafeguardDecision::BlockedLastChannel { uncovered } =
@@ -342,8 +351,10 @@ pub async fn simulate(
 impl Breaker {
     fn reopen(&mut self, cfg: &ServerConfig, now: i64) {
         let schedule = &cfg.breaker.backoff_schedule_minutes;
-        let minutes = schedule[(self.failures as usize).min(schedule.len() - 1)];
-        self.next_half_open_at = Some(now + i64::from(minutes) * 60);
+        let delay = schedule
+            .get((self.failures as usize).min(schedule.len().saturating_sub(1)))
+            .map_or(300, |&minutes| i64::from(minutes) * 60);
+        self.next_half_open_at = Some(now + delay);
         self.state = State::Open;
         self.successes = 0;
         self.run_id = None;
@@ -439,21 +450,33 @@ impl Controller<'_> {
     }
 
     async fn restore(&mut self, manual: bool, apply: bool) -> Result<Value> {
-        let write = apply && !self.cfg.breaker.dry_run;
+        if !apply {
+            let remote = self
+                .client
+                .get_channel(self.c.new_api_channel_id.unwrap())
+                .await?;
+            let overridden = self.b.paused || self.b.applied != Some(remote.settings);
+            let decision = if overridden {
+                "MANUAL_OVERRIDE"
+            } else {
+                "PREVIEW"
+            };
+            return Ok(
+                json!({"slug":self.c.slug,"current":remote.settings,"intended":self.b.original,"decision":decision,"paused":self.b.paused}),
+            );
+        }
+        let write = !self.cfg.breaker.dry_run;
         let Some(remote) = self.current(manual && write).await? else {
             return Ok(json!({"decision":"MANUAL_OVERRIDE","paused":true}));
         };
         let original = self.b.original.unwrap();
-        let mut report = json!({"slug":self.c.slug,"current":remote.settings,"intended":original,"decision":"PREVIEW"});
+        let mut report = json!({"slug":self.c.slug,"current":remote.settings,"intended":original,"decision":"DRY_RUN"});
         if !write {
-            if apply {
-                report["decision"] = json!("DRY_RUN");
-                if !manual {
-                    self.b.next_half_open_at = None;
-                }
-                self.b.last_reason = "Restore preview".into();
-                self.record("DRY_RUN", &report)?;
+            if !manual {
+                self.b.next_half_open_at = None;
             }
+            self.b.last_reason = "Restore preview".into();
+            self.record("DRY_RUN", &report)?;
             return Ok(report);
         }
         self.write(&remote, Some(original.priority), Some(original.status))
@@ -480,11 +503,22 @@ impl Controller<'_> {
         }
         let now = Utc::now().timestamp();
         if let Some(run) = self.b.run_id {
-            let status: String = self.db.query_row(
-                "SELECT json_extract(payload,'$.status') FROM probe_runs WHERE id=?",
-                [run],
-                |r| r.get(0),
-            )?;
+            let status = self
+                .db
+                .query_row(
+                    "SELECT json_extract(payload,'$.status') FROM probe_runs WHERE id=?",
+                    [run],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(status) = status else {
+                self.b.run_id = None;
+                self.b.next_half_open_at =
+                    Some(now + i64::from(self.cfg.breaker.half_open_probe_spacing_minutes) * 60);
+                self.b.last_reason = "Recovery probe result missing".into();
+                return save(self.db, self.cfg, self.c, &self.b);
+            };
             if matches!(status.as_str(), "QUEUED" | "RUNNING" | "CANCELLING") {
                 return Ok(());
             }
@@ -598,6 +632,110 @@ fn recovery_backoff_caps_and_spacing() {
         assert_eq!(b.successes, 0);
         assert_eq!(b.next_half_open_at, Some(400 + minutes * 60));
     }
+}
+
+#[test]
+fn demote_never_raises_priority() {
+    let mut cfg = config::parse_config("{}").unwrap();
+    cfg.breaker.action = Action::Demote;
+    cfg.breaker.demote_priority = -100;
+    for (priority, want) in [(17, -100), (-200, -200)] {
+        let old = Settings {
+            priority,
+            status: 1,
+        };
+        assert_eq!(
+            intended(&cfg, old),
+            Settings {
+                priority: want,
+                ..old
+            }
+        );
+    }
+}
+
+#[test]
+fn half_open_channel_is_not_an_alternative() -> Result<()> {
+    let cfg = config::parse_config(
+        r#"{"channels":[{"slug":"b","upstream":"http://localhost","newApiChannelId":8}]}"#,
+    )?;
+    let mut db = Connection::open_in_memory()?;
+    storage::init(&mut db, &cfg)?;
+    let channels = [7, 8].map(|id| Channel {
+        id,
+        group: "a".into(),
+        models: "x".into(),
+        settings: Settings {
+            priority: 0,
+            status: 1,
+        },
+    });
+    for (state, blocked) in [
+        (State::Closed, false),
+        (State::Open, true),
+        (State::HalfOpen, true),
+    ] {
+        let b = Breaker {
+            state,
+            ..Breaker::default()
+        };
+        save(&db, &cfg, &cfg.channels[0], &b)?;
+        let decision = safeguards::check(&channels[0], &channels, &unavailable(&db, &cfg)?, 1);
+        assert_eq!(decision != SafeguardDecision::Allowed, blocked, "{state:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_preview_does_not_touch_the_database() -> Result<()> {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    // Any non-empty variable serves as the token. Cargo always sets this one.
+    let mut cfg = config::parse_config(
+        r#"{
+        "newApi":{"enabled":true,"tokenEnv":"CARGO_PKG_NAME"},"breaker":{"enabled":true},
+        "channels":[{"slug":"a","upstream":"http://localhost","newApiChannelId":7}]
+    }"#,
+    )?;
+    cfg.new_api.base_url = format!("http://{}", socket.local_addr()?);
+    cfg.notifications.webhook.enabled = true;
+    let app = axum::Router::new().fallback(|| async {
+        axum::Json(json!({"data":{"id":7,"group":"a","models":"x","priority":-100,"status":1}}))
+    });
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let mut db = Connection::open_in_memory()?;
+    storage::init(&mut db, &cfg)?;
+    let client = NewApiClient::new(&cfg.new_api)?;
+    let changes = |db: &Connection| {
+        db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))
+    };
+    for (priority, decision) in [(-100, "PREVIEW"), (50, "MANUAL_OVERRIDE")] {
+        let settings = |priority| {
+            Some(Settings {
+                priority,
+                status: 1,
+            })
+        };
+        let b = Breaker {
+            state: State::Open,
+            original: settings(17),
+            applied: settings(priority),
+            ..Breaker::default()
+        };
+        save(&db, &cfg, &cfg.channels[0], &b)?;
+        let before = changes(&db)?;
+        let report = Controller {
+            cfg: &cfg,
+            db: &mut db,
+            client: &client,
+            c: &cfg.channels[0],
+            b,
+        }
+        .restore(true, false)
+        .await?;
+        assert_eq!(report["decision"], decision);
+        assert_eq!(changes(&db)?, before);
+    }
+    Ok(())
 }
 
 #[test]

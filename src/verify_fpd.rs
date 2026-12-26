@@ -188,6 +188,45 @@ pub async fn verify(
             relay_model(&cfg.defaults.codex_model, "gpt-6.3-astra"),
         ),
     };
+    // ProbeRunner already owns the lock and reserves the external FPD allowance.
+    let _guard = if trigger == "probe" {
+        None
+    } else {
+        let guard = crate::scheduler::probe_lock()?.context("已有探针运行中")?;
+        let scope = crate::scheduler::scope(
+            channel.map_or("front", |c| &c.slug),
+            &requested_model,
+            crate::probes::Kind::Fpd,
+        );
+        let input = channel
+            .and_then(|c| c.input_per_million)
+            .unwrap_or(cfg.probes.input_per_million);
+        let output = channel
+            .and_then(|c| c.output_per_million)
+            .unwrap_or(cfg.probes.output_per_million);
+        let free = channel.map_or_else(|| cfg.free_providers.contains(&provider), |c| c.free);
+        let cost = if free {
+            0.
+        } else {
+            (input * PROBE_LIMIT.input as f64 + output * PROBE_LIMIT.output as f64)
+                * f64::from(count)
+                / 1e6
+        };
+        let mut db = crate::storage::open()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(reason) = crate::scheduler::charge(
+            &tx,
+            cfg,
+            &scope,
+            PROBE_LIMIT.total() * u64::from(count),
+            cost,
+            trigger == "auto-anomaly",
+        )? {
+            bail!("核验被跳过：{reason}")
+        }
+        tx.commit()?;
+        Some(guard)
+    };
     let mut cmd = bun(cfg)?;
     cmd.current_dir(dir)
         .arg("run")
@@ -298,8 +337,18 @@ pub fn background(cfg: ServerConfig, provider: Provider, model: Option<String>) 
     }
     let mut cooldowns: BTreeMap<Provider, i64> = config::read(COOLDOWN)?;
     let now = Utc::now().timestamp_millis();
-    if let Some(last) = cooldowns.get(&provider)
-        && ((now - *last) as f64) < cfg.anomaly.auto_verify_cooldown_minutes * 60000.0
+    let scope = crate::scheduler::scope(
+        "front",
+        model.as_deref().unwrap_or_default(),
+        crate::probes::Kind::Fpd,
+    );
+    let last = crate::storage::open()?.query_row(
+        "SELECT max(last_run) FROM probe_meter WHERE scope=?",
+        [scope],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    if let Some(last) = last
+        && ((now - last) as f64) < cfg.anomaly.auto_verify_cooldown_minutes * 60000.0
     {
         return Ok(());
     }

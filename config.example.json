@@ -44,7 +44,8 @@
   "admin": {
     "enabled": true,
     "listenHost": "127.0.0.1",
-    "listenPort": 3428
+    "listenPort": 3428,
+    "maskAccounts": false
   },
   "maxDiskBytes": 536870912,
   "legacyJsonl": false,
@@ -55,7 +56,20 @@
       "chatId": "",
       "apiBase": "https://api.telegram.org",
       "proxy": null,
-      "parseMode": null
+      "parseMode": null,
+      "commands": {
+        "enabled": false,
+        "registerMenu": false,
+        "allowedChatIds": [],
+        "allowedUserIds": [],
+        "allowProbes": false,
+        "allowPaid": false,
+        "allowedChannels": [],
+        "allowedProbes": ["fpd", "ladder"],
+        "allowedTiers": ["quick"],
+        "aliases": {},
+        "cooldownSeconds": 60
+      }
     },
     "webhook": {
       "enabled": false,
@@ -93,6 +107,7 @@
     "pollSeconds": 60,
     "thresholdPercent": 90.0,
     "recoverPercent": 85.0,
-    "providers": []
+    "providers": [],
+    "channelPools": {}
   }
 }
